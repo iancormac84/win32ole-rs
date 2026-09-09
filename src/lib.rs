@@ -21,7 +21,7 @@ pub use {
     olemethoddata::OleMethodData,
     oleparamdata::OleParamData,
     oletypedata::OleTypeData,
-    oletypelibdata::{oletypelib_from_guid, OleTypeLibData},
+    oletypelibdata::{OleTypeLibData, oletypelib_from_guid},
     olevariabledata::OleVariableData,
     util::{init_runtime, ole_initialized},
 };

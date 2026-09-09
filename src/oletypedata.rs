@@ -1,28 +1,28 @@
 use crate::{
+    OleMethodData,
     error::{Error, OleError, Result},
     olemethoddata::ole_methods_from_typeinfo,
     oletypelibdata::typelib_file,
     olevariabledata::OleVariableData,
     types::{OleClassNames, ReferencedTypes, TypeInfos, Variables},
     util::{ole_docinfo_from_type, ole_initialized, ole_typedesc2val},
-    OleMethodData,
 };
 use std::{
     iter::zip,
     ptr::{self, NonNull},
 };
 use windows::{
-    core::{BSTR, GUID},
-    Win32::System::{
-        Com::{
-            ITypeInfo, ITypeLib, ProgIDFromCLSID, StringFromGUID2, IMPLTYPEFLAGS,
-            IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET,
-            INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, TKIND_ALIAS, TYPEATTR, TYPEKIND,
+    Win32::{
+        combaseapi::{ProgIDFromCLSID, StringFromGUID2},
+        oaidl::{
+            DISPID, HREFTYPE, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC,
+            INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib,
+            TKIND_ALIAS, TYPEATTR, TYPEFLAG_FHIDDEN, TYPEFLAG_FRESTRICTED, TYPEKIND,
         },
-        Ole::{LoadTypeLibEx, REGKIND_NONE, TYPEFLAG_FHIDDEN, TYPEFLAG_FRESTRICTED},
+        oleauto::{LoadTypeLibEx, REGKIND_NONE},
     },
+    core::{BSTR, GUID, HSTRING, PWSTR},
 };
-use windows_core::HSTRING;
 
 pub struct OleTypeData {
     typeinfo: ITypeInfo,
@@ -58,7 +58,17 @@ impl OleTypeData {
     }
     pub fn from_typeinfo(typeinfo: ITypeInfo) -> windows::core::Result<OleTypeData> {
         let mut name = BSTR::default();
-        unsafe { typeinfo.GetDocumentation(-1, Some(&mut name), None, ptr::null_mut(), None) }?;
+        unsafe {
+            typeinfo
+                .GetDocumentation(
+                    DISPID(-1),
+                    &mut name,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()
+        }?;
         let name = String::try_from(name)?;
 
         let type_attr = unsafe { typeinfo.GetTypeAttr() }?;
@@ -82,10 +92,10 @@ impl OleTypeData {
         let mut strhelpfile = BSTR::default();
         ole_docinfo_from_type(
             &self.typeinfo,
-            Some(&mut strname),
-            Some(&mut strdocstring),
+            &mut strname,
+            &mut strdocstring,
             &mut whelpcontext,
-            Some(&mut strhelpfile),
+            &mut strhelpfile,
         )?;
         Ok((
             String::try_from(strname)?,
@@ -98,10 +108,10 @@ impl OleTypeData {
         let mut helpstring = BSTR::default();
         ole_docinfo_from_type(
             &self.typeinfo,
-            None,
-            Some(&mut helpstring),
             ptr::null_mut(),
-            None,
+            &mut helpstring,
+            ptr::null_mut(),
+            ptr::null_mut(),
         )?;
         Ok(String::try_from(helpstring)?)
     }
@@ -109,16 +119,22 @@ impl OleTypeData {
         let mut helpfile = BSTR::default();
         ole_docinfo_from_type(
             &self.typeinfo,
-            None,
-            None,
             ptr::null_mut(),
-            Some(&mut helpfile),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpfile,
         )?;
         Ok(String::try_from(helpfile)?)
     }
     pub fn helpcontext(&self) -> Result<u32> {
         let mut helpcontext = 0;
-        ole_docinfo_from_type(&self.typeinfo, None, None, &mut helpcontext, None)?;
+        ole_docinfo_from_type(
+            &self.typeinfo,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpcontext,
+            ptr::null_mut(),
+        )?;
         Ok(helpcontext)
     }
     pub fn major_version(&self) -> u16 {
@@ -132,7 +148,7 @@ impl OleTypeData {
     }
     #[allow(non_snake_case, unused_variables)]
     pub fn ole_type(&self) -> &str {
-        let kind = unsafe { self.type_attr.as_ref().typekind.0 };
+        let kind = unsafe { self.type_attr.as_ref().typekind };
         match kind {
             0 => "Enum",
             1 => "Record",
@@ -143,20 +159,20 @@ impl OleTypeData {
             6 => "Alias",
             7 => "Union",
             8 => "Max",
-            _ => panic!("TYPEKIND({kind}) has no WINAPI raw representation"),
+            _ => panic!("{kind} has no WINAPI raw representation"),
         }
     }
     pub fn guid(&self) -> GUID {
         unsafe { self.type_attr.as_ref().guid }
     }
     pub fn guid_str(&self) -> String {
-        let mut buffer = vec![0; 80];
+        let buffer = PWSTR::from_raw(vec![0; 80].as_mut_ptr());
 
-        let len = unsafe { StringFromGUID2(&self.type_attr.as_ref().guid, &mut buffer) };
+        let len = unsafe { StringFromGUID2(&self.type_attr.as_ref().guid, buffer, 80) };
         if len > 3 {
-            String::from_utf16(&buffer[..len as usize - 1]).unwrap()
+            unsafe { buffer.to_string().unwrap() }
         } else {
-            String::new()
+            unreachable!("StringFromGUID2 failed to convert GUID to string");
         }
     }
     pub fn progid(&self) -> Result<String> {
@@ -165,7 +181,7 @@ impl OleTypeData {
     }
     pub fn visible(&self) -> bool {
         let typeflags = unsafe { self.type_attr.as_ref().wTypeFlags };
-        typeflags & (TYPEFLAG_FHIDDEN.0 | TYPEFLAG_FRESTRICTED.0) as u16 == 0
+        typeflags & (TYPEFLAG_FHIDDEN | TYPEFLAG_FRESTRICTED) as u16 == 0
     }
     pub fn variables(&self) -> Vec<Result<OleVariableData>> {
         let vars = Variables::new(self.typeinfo(), self.attribs());
@@ -186,15 +202,15 @@ impl OleTypeData {
     pub fn ole_methods(&self) -> Result<Vec<OleMethodData>> {
         ole_methods_from_typeinfo(
             self.typeinfo.clone(),
-            INVOKE_FUNC.0 | INVOKE_PROPERTYGET.0 | INVOKE_PROPERTYPUT.0 | INVOKE_PROPERTYPUTREF.0,
+            INVOKE_FUNC | INVOKE_PROPERTYGET | INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF,
         )
     }
-    fn ole_type_impl_ole_types(&self, implflags: IMPLTYPEFLAGS) -> Result<Vec<OleTypeData>> {
+    fn ole_type_impl_ole_types(&self, implflags: i32) -> Result<Vec<OleTypeData>> {
         let mut types = vec![];
 
         let referenced_types = ReferencedTypes::from_type(self);
         for referenced_type in referenced_types.filter_map(|t| t.ok()) {
-            if referenced_type.matches(implflags) {
+            if referenced_type.matches(implflags as u32) {
                 let type_ = OleTypeData::try_from(referenced_type.into_typeinfo());
                 if let Ok(type_) = type_ {
                     types.push(type_);
@@ -205,22 +221,22 @@ impl OleTypeData {
         Ok(types)
     }
     pub fn implemented_ole_types(&self) -> Result<Vec<OleTypeData>> {
-        self.ole_type_impl_ole_types(IMPLTYPEFLAGS(0))
+        self.ole_type_impl_ole_types(0)
     }
     pub fn source_ole_types(&self) -> Result<Vec<OleTypeData>> {
-        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FSOURCE)
+        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FSOURCE as i32)
     }
     pub fn default_event_sources(&self) -> Result<Vec<OleTypeData>> {
-        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FSOURCE | IMPLTYPEFLAG_FDEFAULT)
+        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FSOURCE as i32 | IMPLTYPEFLAG_FDEFAULT as i32)
     }
     pub fn default_ole_types(&self) -> Result<Vec<OleTypeData>> {
-        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FDEFAULT)
+        self.ole_type_impl_ole_types(IMPLTYPEFLAG_FDEFAULT as i32)
     }
     pub fn name(&self) -> &str {
         &self.name
     }
     pub fn get_ref_type_info(&self, ref_type: u32) -> Result<OleTypeData> {
-        let ref_type_info = unsafe { self.typeinfo.GetRefTypeInfo(ref_type)? };
+        let ref_type_info = unsafe { self.typeinfo.GetRefTypeInfo(HREFTYPE(ref_type))? };
 
         OleTypeData::try_from(ref_type_info)
     }
@@ -252,7 +268,7 @@ impl TryFrom<ITypeInfo> for OleTypeData {
     fn try_from(typeinfo: ITypeInfo) -> Result<OleTypeData> {
         let mut index = 0;
         let mut typelib = None;
-        let result = unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index) };
+        let result = unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index).ok() };
         if let Err(error) = result {
             return Err(OleError::interface(
                 error,
@@ -263,7 +279,15 @@ impl TryFrom<ITypeInfo> for OleTypeData {
         let typelib = typelib.unwrap();
         let mut bstr = BSTR::default();
         let result = unsafe {
-            typelib.GetDocumentation(index as i32, Some(&mut bstr), None, ptr::null_mut(), None)
+            typelib
+                .GetDocumentation(
+                    index as i32,
+                    &mut bstr,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()
         };
         if let Err(error) = result {
             return Err(
@@ -321,13 +345,13 @@ mod tests {
         assert_eq!(ole_type.ole_type(), "Class");
         assert_eq!(
             ole_type.guid_str(),
-            "{13709620-C279-11CE-A49E-444553540000}"
+            "{13709620-C279-11CE-A49E-444553540000}".to_string()
         );
         assert_eq!(ole_type.progid().unwrap(), "Shell.Application.1");
         assert!(ole_type.visible());
         assert_eq!(ole_type.major_version(), 0);
         assert_eq!(ole_type.minor_version(), 0);
-        assert_eq!(ole_type.typekind().0, 5);
+        assert_eq!(ole_type.typekind(), 5);
         assert_eq!(
             ole_type.helpstring().unwrap(),
             "Shell Object Type Information"
@@ -336,11 +360,13 @@ mod tests {
         assert_eq!(ole_type.helpfile().unwrap(), "");
         assert_eq!(ole_type.helpcontext().unwrap(), 0);
         assert!(ole_type.variables().is_empty());
-        assert!(ole_type
-            .ole_methods()
-            .unwrap()
-            .iter()
-            .any(|m| m.name() == "NameSpace"));
+        assert!(
+            ole_type
+                .ole_methods()
+                .unwrap()
+                .iter()
+                .any(|m| m.name() == "NameSpace")
+        );
 
         let ole_type2 = super::OleTypeData::new("{13709620-C279-11CE-A49E-444553540000}", "Shell");
         assert!(ole_type2.is_ok());

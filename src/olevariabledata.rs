@@ -1,14 +1,11 @@
 use std::ptr::{self, NonNull};
 
 use windows::{
-    core::BSTR,
-    Win32::System::{
-        Com::{
-            ITypeInfo, VARDESC, VARFLAG_FHIDDEN, VARFLAG_FNONBROWSABLE, VARFLAG_FRESTRICTED,
-            VARKIND, VAR_CONST, VAR_DISPATCH, VAR_PERINSTANCE, VAR_STATIC,
-        },
-        Variant::VARIANT,
+    Win32::oaidl::{
+        DISPID, ITypeInfo, VAR_CONST, VAR_DISPATCH, VAR_PERINSTANCE, VAR_STATIC, VARDESC,
+        VARFLAG_FHIDDEN, VARFLAG_FNONBROWSABLE, VARFLAG_FRESTRICTED, VARIANT, VARKIND,
     },
+    core::BSTR,
 };
 
 use crate::{error::Result, util::ole_typedesc2val};
@@ -68,8 +65,8 @@ impl OleVariableData {
     }
     //pub fn value(&self)
     pub fn visible(&self) -> bool {
-        let visible = unsafe { (self.var_desc.as_ref()).wVarFlags.0 }
-            & (VARFLAG_FHIDDEN.0 | VARFLAG_FRESTRICTED.0 | VARFLAG_FNONBROWSABLE.0)
+        let visible = unsafe { (self.var_desc.as_ref()).wVarFlags }
+            & (VARFLAG_FHIDDEN | VARFLAG_FRESTRICTED | VARFLAG_FNONBROWSABLE) as u16
             == 0;
         visible
     }
@@ -85,26 +82,27 @@ impl OleVariableData {
     pub fn varkind(&self) -> VARKIND {
         unsafe { (self.var_desc.as_ref()).varkind }
     }
-    pub fn member_id(&self) -> i32 {
+    pub fn member_id(&self) -> DISPID {
         unsafe { self.var_desc.as_ref().memid }
     }
     fn docinfo(
         &self,
-        name: Option<*mut BSTR>,
-        helpstr: Option<*mut BSTR>,
+        name: *mut BSTR,
+        helpstr: *mut BSTR,
         helpcontext: *mut u32,
-        helpfile: Option<*mut BSTR>,
+        helpfile: *mut BSTR,
     ) -> Result<()> {
-        unsafe {
-            self.typeinfo.GetDocumentation(
-                self.var_desc.as_ref().memid,
-                name,
-                helpstr,
-                helpcontext,
-                helpfile,
-            )?
-        };
-        Ok(())
+        Ok(unsafe {
+            self.typeinfo
+                .GetDocumentation(
+                    self.var_desc.as_ref().memid,
+                    name,
+                    helpstr,
+                    helpcontext,
+                    helpfile,
+                )
+                .ok()?
+        })
     }
     pub fn get_documentation(&self) -> Result<(String, String, u32, String)> {
         let mut strname = BSTR::default();
@@ -112,10 +110,10 @@ impl OleVariableData {
         let mut whelpcontext = 0;
         let mut strhelpfile = BSTR::default();
         self.docinfo(
-            Some(&mut strname),
-            Some(&mut strdocstring),
+            &mut strname,
+            &mut strdocstring,
             &mut whelpcontext,
-            Some(&mut strhelpfile),
+            &mut strhelpfile,
         )?;
         Ok((
             String::try_from(strname)?,
@@ -126,17 +124,32 @@ impl OleVariableData {
     }
     pub fn helpstring(&self) -> Result<String> {
         let mut helpstring = BSTR::default();
-        self.docinfo(None, Some(&mut helpstring), ptr::null_mut(), None)?;
+        self.docinfo(
+            ptr::null_mut(),
+            &mut helpstring,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )?;
         Ok(String::try_from(helpstring)?)
     }
     pub fn helpfile(&self) -> Result<String> {
         let mut helpfile = BSTR::default();
-        self.docinfo(None, None, ptr::null_mut(), Some(&mut helpfile))?;
+        self.docinfo(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpfile,
+        )?;
         Ok(String::try_from(helpfile)?)
     }
     pub fn helpcontext(&self) -> Result<u32> {
         let mut helpcontext = 0;
-        self.docinfo(None, None, &mut helpcontext, None)?;
+        self.docinfo(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpcontext,
+            ptr::null_mut(),
+        )?;
         Ok(helpcontext)
     }
 }
@@ -149,8 +162,6 @@ impl Drop for OleVariableData {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Com::VARKIND;
-
     #[test]
     fn test_win32ole_variable() {
         let ole_type = crate::OleTypeData::new(
@@ -177,7 +188,7 @@ mod tests {
         assert_eq!(var.ole_type(), "INT");
         assert_eq!(var.ole_type_detail(), ["INT"]);
         assert_eq!(var.variable_kind(), "CONSTANT");
-        assert_eq!(var.varkind(), VARKIND(2));
+        assert_eq!(var.varkind(), 2);
 
         let ole_type1 =
             crate::OleTypeData::new("Microsoft Windows Installer Object Library", "Installer");
@@ -188,11 +199,7 @@ mod tests {
             .iter()
             .filter_map(|v| {
                 let v = v.as_ref().unwrap();
-                if v.name() == "UILevel" {
-                    Some(v)
-                } else {
-                    None
-                }
+                if v.name() == "UILevel" { Some(v) } else { None }
             })
             .take(1)
             .next()
@@ -201,6 +208,6 @@ mod tests {
         assert_eq!(var1.ole_type_detail(), ["USERDEFINED", "MsiUILevel"]);
         assert!(var1.visible());
         assert_eq!(var1.variable_kind(), "DISPATCH");
-        assert_eq!(var1.varkind(), VARKIND(3));
+        assert_eq!(var1.varkind(), 3);
     }
 }

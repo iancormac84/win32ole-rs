@@ -1,22 +1,20 @@
 use crate::{
-    error::{OleError, Result},
     G_RUNNING_NANO,
+    error::{OleError, Result},
 };
 use std::{marker::PhantomData, ptr};
 use windows::{
-    core::{Interface, BSTR, GUID, HSTRING},
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
-        System::{
-            Com::{
-                CLSIDFromProgID, CLSIDFromString, CoCreateInstance, CoIncrementMTAUsage,
-                CoInitializeEx, CoUninitialize, ITypeInfo, ITypeLib, CLSCTX_INPROC_SERVER,
-                CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CO_MTA_USAGE_COOKIE, TYPEDESC,
-            },
-            Ole::{OleInitialize, OleUninitialize},
-            Variant::{VT_PTR, VT_SAFEARRAY},
+        combaseapi::{
+            CLSIDFromProgID, CLSIDFromString, CO_MTA_USAGE_COOKIE, CoIncrementMTAUsage,
+            CoInitializeEx, CoUninitialize,
         },
+        oaidl::{ITypeInfo, ITypeLib, TYPEDESC},
+        objbase::COINIT_MULTITHREADED,
+        ole2::{OleInitialize, OleUninitialize},
+        wtypes::{VARTYPE, VT_PTR, VT_SAFEARRAY},
     },
+    core::{BSTR, GUID, HRESULT, HSTRING},
 };
 
 /// Initialize a new multithreaded apartment (MTA) runtime. This will ensure
@@ -33,18 +31,18 @@ pub fn init_runtime() -> windows::core::Result<CO_MTA_USAGE_COOKIE> {
 thread_local!(static OLE_INITIALIZED: OleInitialized = {
     unsafe {
         let result = if *G_RUNNING_NANO {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()
+            CoInitializeEx(None, COINIT_MULTITHREADED as u32)
         } else {
-            OleInitialize(None)
+            OleInitialize(ptr::null_mut())
         };
-        match result.clone().map_err(|e| e.code()) {
-            Ok(_) | Err(RPC_E_CHANGED_MODE) => {
+        match result {
+            HRESULT(0) | /*RPC_E_CHANGED_MODE*/ HRESULT(0x80010106) => {
                 OleInitialized {
-                    result,
+                    result: result.ok(),
                     _ptr: PhantomData,
                 }
             },
-            Err(error) => {
+            error => {
                 let runtime_error = OleError::runtime(error, "failed: OLE initialization");
                 panic!("{runtime_error}");
             }
@@ -97,11 +95,6 @@ pub fn get_class_id<S: AsRef<str>>(s: S) -> Result<GUID> {
             },
         }
     }
-}
-
-pub fn create_instance<T: Interface>(clsid: &GUID) -> windows::core::Result<T> {
-    let flags = CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER;
-    unsafe { CoCreateInstance(clsid, None, flags) }
 }
 
 pub fn ole_typedesc2val(
@@ -181,7 +174,7 @@ pub fn ole_ptrtype2val(
 ) -> String {
     let mut type_ = "".into();
 
-    if typedesc.vt == VT_PTR || typedesc.vt == VT_SAFEARRAY {
+    if typedesc.vt == VARTYPE(VT_PTR as u16) || typedesc.vt == VARTYPE(VT_SAFEARRAY as u16) {
         type_ = ole_typedesc2val(
             typeinfo,
             unsafe { &*typedesc.Anonymous.lptdesc },
@@ -204,10 +197,10 @@ pub fn ole_usertype2val(
     let mut bstrname = BSTR::default();
     let result = ole_docinfo_from_type(
         &reftypeinfo,
-        Some(&mut bstrname),
-        None,
+        &mut bstrname,
         ptr::null_mut(),
-        None,
+        ptr::null_mut(),
+        ptr::null_mut(),
     );
     if result.is_err() {
         return None;
@@ -225,15 +218,22 @@ pub fn ole_usertype2val(
 
 pub(crate) fn ole_docinfo_from_type(
     typeinfo: &ITypeInfo,
-    name: Option<*mut BSTR>,
-    helpstr: Option<*mut BSTR>,
+    name: *mut BSTR,
+    helpstr: *mut BSTR,
     helpcontext: *mut u32,
-    helpfile: Option<*mut BSTR>,
+    helpfile: *mut BSTR,
 ) -> Result<()> {
     let mut typelib: Option<ITypeLib> = None;
     let mut index = 0;
-    unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index)? };
+    unsafe {
+        typeinfo
+            .GetContainingTypeLib(&mut typelib, &mut index)
+            .ok()?
+    };
     let typelib = typelib.unwrap();
-    unsafe { typelib.GetDocumentation(index as i32, name, helpstr, helpcontext, helpfile)? };
-    Ok(())
+    Ok(unsafe {
+        typelib
+            .GetDocumentation(index as i32, name, helpstr, helpcontext, helpfile)
+            .ok()?
+    })
 }

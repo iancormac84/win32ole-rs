@@ -1,17 +1,17 @@
 use std::ptr::NonNull;
 
 use windows::{
-    core::BSTR,
-    Win32::System::{
-        Com::{ITypeInfo, ELEMDESC, FUNCDESC},
-        Ole::{PARAMFLAGS, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT, PARAMFLAG_FRETVAL},
+    Win32::oaidl::{
+        ELEMDESC, FUNCDESC, ITypeInfo, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
+        PARAMFLAG_FRETVAL,
     },
+    core::BSTR,
 };
 
 use crate::{
+    OleMethodData,
     error::{Error, Result},
     util::ole_typedesc2val,
-    OleMethodData,
 };
 
 pub struct OleParamData {
@@ -79,7 +79,7 @@ impl OleParamData {
         );
         Ok(typedetails)
     }
-    pub fn param_flags(&self) -> PARAMFLAGS {
+    pub fn param_flags(&self) -> u16 {
         unsafe {
             (*(self.func_desc.as_ref())
                 .lprgelemdescParam
@@ -89,21 +89,21 @@ impl OleParamData {
             .wParamFlags
         }
     }
-    fn ole_param_flag_mask(&self, mask: u16) -> bool {
+    fn ole_param_flag_mask(&self, mask: i32) -> bool {
         let paramflags = self.param_flags();
-        paramflags & PARAMFLAGS(mask) != PARAMFLAGS(0)
+        paramflags & mask as u16 != 0
     }
     pub fn input(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FIN.0)
+        self.ole_param_flag_mask(PARAMFLAG_FIN as i32)
     }
     pub fn output(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FOUT.0)
+        self.ole_param_flag_mask(PARAMFLAG_FOUT as i32)
     }
     pub fn optional(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FOPT.0)
+        self.ole_param_flag_mask(PARAMFLAG_FOPT as i32)
     }
     pub fn retval(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FRETVAL.0)
+        self.ole_param_flag_mask(PARAMFLAG_FRETVAL as i32)
     }
     /*pub fn default_val<T>(&self) -> Option<T> {
         let mask = PARAMFLAGS(PARAMFLAG_FOPT.0 | PARAMFLAG_FHASDEFAULT.0);
@@ -152,7 +152,16 @@ fn oleparam_ole_param_from_index(
     let cmaxnames = unsafe { func_desc.as_ref() }.cParams as u32 + 1;
     let mut bstrs = vec![BSTR::default(); cmaxnames as usize];
     let mut len = 0;
-    let result = unsafe { typeinfo.GetNames(func_desc.as_ref().memid, &mut bstrs, &mut len) };
+    let result = unsafe {
+        typeinfo
+            .GetNames(
+                func_desc.as_ref().memid,
+                bstrs.as_mut_ptr(),
+                cmaxnames,
+                &mut len,
+            )
+            .ok()
+    };
     if let Err(error) = result {
         unsafe { typeinfo.ReleaseFuncDesc(func_desc.as_ptr()) };
         return Err(Error::Custom(format!(

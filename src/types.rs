@@ -1,13 +1,11 @@
 use std::ptr::{self, NonNull};
 
 use windows::{
+    Win32::oaidl::{FUNCDESC, IMPLTYPEFLAG_FSOURCE, ITypeInfo, ITypeLib, TYPEATTR},
     core::BSTR,
-    Win32::System::Com::{
-        ITypeInfo, ITypeLib, FUNCDESC, IMPLTYPEFLAGS, IMPLTYPEFLAG_FSOURCE, TYPEATTR,
-    },
 };
 
-use crate::{olevariabledata::OleVariableData, OleTypeData};
+use crate::{OleTypeData, olevariabledata::OleVariableData};
 
 pub struct TypeInfos<'a> {
     typelib: &'a ITypeLib,
@@ -65,13 +63,15 @@ impl<'a> Iterator for OleClassNames<'a> {
 
         let mut bstrname = BSTR::default();
         let result = unsafe {
-            self.typelib.GetDocumentation(
-                self.index as i32,
-                Some(&mut bstrname),
-                None,
-                ptr::null_mut(),
-                None,
-            )
+            self.typelib
+                .GetDocumentation(
+                    self.index as i32,
+                    &mut bstrname,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()
         };
         self.index += 1;
         if let Err(error) = result {
@@ -87,15 +87,10 @@ pub struct TypeImplDesc {
     typeinfo: ITypeInfo,
     ref_type: u32,
     index: u32,
-    impl_type_flags: IMPLTYPEFLAGS,
+    impl_type_flags: u32,
 }
 impl TypeImplDesc {
-    pub fn new(
-        typeinfo: ITypeInfo,
-        ref_type: u32,
-        index: u32,
-        impl_type_flags: IMPLTYPEFLAGS,
-    ) -> Self {
+    pub fn new(typeinfo: ITypeInfo, ref_type: u32, index: u32, impl_type_flags: u32) -> Self {
         TypeImplDesc {
             typeinfo,
             ref_type,
@@ -113,22 +108,24 @@ impl TypeImplDesc {
         self.ref_type
     }
     pub fn is_source(&self) -> bool {
-        self.impl_type_flags & IMPLTYPEFLAG_FSOURCE != IMPLTYPEFLAGS(0)
+        self.impl_type_flags & IMPLTYPEFLAG_FSOURCE as u32 != 0
     }
-    pub fn matches(&self, flags: IMPLTYPEFLAGS) -> bool {
+    pub fn matches(&self, flags: u32) -> bool {
         (self.impl_type_flags & flags) == flags
     }
     pub fn name(&self) -> windows::core::Result<String> {
         let funcdesc = unsafe { self.typeinfo.GetFuncDesc(self.index)? };
         let mut bstrname = BSTR::default();
         let result = unsafe {
-            self.typeinfo.GetDocumentation(
-                (*funcdesc).memid,
-                Some(&mut bstrname),
-                None,
-                ptr::null_mut(),
-                None,
-            )
+            self.typeinfo
+                .GetDocumentation(
+                    (*funcdesc).memid,
+                    &mut bstrname,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()
         };
         unsafe { self.typeinfo.ReleaseFuncDesc(funcdesc) };
         result?;
@@ -187,9 +184,9 @@ impl<'a> Iterator for ReferencedTypes<'a> {
 
             Some(Ok(TypeImplDesc::new(
                 ref_type_info,
-                ref_type,
+                ref_type.0,
                 self.method_index,
-                impl_type_flags,
+                impl_type_flags as u32,
             )))
         }
     }
@@ -210,7 +207,7 @@ impl Method {
         (self.typeinfo, self.func_desc, self.bstrname, self.index)
     }
     pub fn invkind_matches(&self, mask: i32) -> bool {
-        let invkind = unsafe { self.func_desc.as_ref().invkind.0 };
+        let invkind = unsafe { self.func_desc.as_ref().invkind };
         invkind & mask != 0
     }
 }
@@ -252,13 +249,15 @@ impl<'a> Iterator for Methods<'a> {
         };
         let mut bstrname = BSTR::default();
         let result = unsafe {
-            self.typeinfo.GetDocumentation(
-                (*funcdesc).memid,
-                Some(&mut bstrname),
-                None,
-                ptr::null_mut(),
-                None,
-            )
+            self.typeinfo
+                .GetDocumentation(
+                    (*funcdesc).memid,
+                    &mut bstrname,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()
         };
         let old_index = self.index;
         self.index += 1;
@@ -317,7 +316,8 @@ impl<'a> Iterator for Variables<'a> {
         let mut len = 0;
         let result = unsafe {
             self.typeinfo
-                .GetNames((*var_desc).memid, &mut rgbstrnames, &mut len)
+                .GetNames((*var_desc).memid, rgbstrnames.as_mut_ptr(), 1, &mut len)
+                .ok()
         };
         self.index += 1;
         if let Err(error) = result {

@@ -1,10 +1,15 @@
 use std::{
-    ffi::IntoStringError, fmt, io, num::{ParseFloatError, TryFromIntError}, ops::Deref, str::Utf8Error, string::FromUtf16Error
+    ffi::IntoStringError,
+    fmt, io,
+    num::{ParseFloatError, TryFromIntError},
+    ops::Deref,
+    str::Utf8Error,
+    string::FromUtf16Error,
 };
 
 use windows::{
+    Win32::oaidl::EXCEPINFO,
     core::{HRESULT, WIN32_ERROR},
-    Win32::System::Com::EXCEPINFO,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -191,8 +196,11 @@ impl fmt::Display for Error {
 
 fn ole_excepinfo2msg(excepinfo: &EXCEPINFO) -> String {
     let mut excepinfo = excepinfo.clone();
-    if let Some(func) = excepinfo.pfnDeferredFillIn {
-        let _ = unsafe { func(&mut excepinfo) };
+    if !excepinfo.pfnDeferredFillIn.is_null() {
+        let function = unsafe {
+            std::mem::transmute::<*mut u8, fn(&mut EXCEPINFO) -> i32>(excepinfo.pfnDeferredFillIn)
+        };
+        let result = function(&mut excepinfo);
     }
 
     let s = &excepinfo.bstrSource;
@@ -208,7 +216,7 @@ fn ole_excepinfo2msg(excepinfo: &EXCEPINFO) -> String {
         String::new()
     };
     let mut msg = if excepinfo.wCode == 0 {
-        format!("\n    OLE error code: {} in ", excepinfo.scode)
+        format!("\n    OLE error code: {} in ", excepinfo.scode.0)
     } else {
         format!("\n    OLE error code: {} in ", excepinfo.wCode)
     };

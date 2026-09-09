@@ -1,22 +1,21 @@
 use crate::{
+    OleTypeData,
     error::Result,
     oleparamdata::OleParamData,
     types::{Methods, Parents, ReferencedTypes},
     util::{ole_docinfo_from_type, ole_typedesc2val},
-    OleTypeData,
 };
 use std::ptr::{self, NonNull};
 use windows::{
-    core::BSTR,
-    Win32::System::{
-        Com::{
-            ITypeInfo, FUNCDESC, FUNCKIND, INVOKEKIND, INVOKE_FUNC, INVOKE_PROPERTYGET,
-            INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, TKIND_COCLASS, TYPEATTR, TYPEDESC,
+    Win32::{
+        oaidl::{
+            DISPID, FUNCDESC, HREFTYPE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
+            INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_COCLASS, TYPEATTR, TYPEDESC,
         },
-        Variant::VARENUM,
+        wtypes::VARTYPE,
     },
+    core::{BSTR, HSTRING},
 };
-use windows_core::HSTRING;
 
 #[derive(Debug)]
 pub struct OleMethodData {
@@ -97,21 +96,22 @@ impl OleMethodData {
     }
     fn docinfo(
         &self,
-        name: Option<*mut BSTR>,
-        helpstr: Option<*mut BSTR>,
+        name: *mut BSTR,
+        helpstr: *mut BSTR,
         helpcontext: *mut u32,
-        helpfile: Option<*mut BSTR>,
+        helpfile: *mut BSTR,
     ) -> Result<()> {
-        unsafe {
-            self.typeinfo.GetDocumentation(
-                self.func_desc.as_ref().memid,
-                name,
-                helpstr,
-                helpcontext,
-                helpfile,
-            )?
-        };
-        Ok(())
+        Ok(unsafe {
+            self.typeinfo
+                .GetDocumentation(
+                    self.func_desc.as_ref().memid,
+                    name,
+                    helpstr,
+                    helpcontext,
+                    helpfile,
+                )
+                .ok()?
+        })
     }
     pub fn get_documentation(&self) -> Result<(String, String, u32, String)> {
         let mut strname = BSTR::default();
@@ -119,10 +119,10 @@ impl OleMethodData {
         let mut whelpcontext = 0;
         let mut strhelpfile = BSTR::default();
         self.docinfo(
-            Some(&mut strname),
-            Some(&mut strdocstring),
+            &mut strname,
+            &mut strdocstring,
             &mut whelpcontext,
-            Some(&mut strhelpfile),
+            &mut strhelpfile,
         )?;
         Ok((
             String::try_from(strname)?,
@@ -133,20 +133,35 @@ impl OleMethodData {
     }
     pub fn helpstring(&self) -> Result<String> {
         let mut helpstring = BSTR::default();
-        self.docinfo(None, Some(&mut helpstring), ptr::null_mut(), None)?;
+        self.docinfo(
+            ptr::null_mut(),
+            &mut helpstring,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )?;
         Ok(String::try_from(helpstring)?)
     }
     pub fn helpfile(&self) -> Result<String> {
         let mut helpfile = BSTR::default();
-        self.docinfo(None, None, ptr::null_mut(), Some(&mut helpfile))?;
+        self.docinfo(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpfile,
+        )?;
         Ok(String::try_from(helpfile)?)
     }
     pub fn helpcontext(&self) -> Result<u32> {
         let mut helpcontext = 0;
-        self.docinfo(None, None, &mut helpcontext, None)?;
+        self.docinfo(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut helpcontext,
+            ptr::null_mut(),
+        )?;
         Ok(helpcontext)
     }
-    pub fn dispid(&self) -> i32 {
+    pub fn dispid(&self) -> DISPID {
         unsafe { self.func_desc.as_ref().memid }
     }
     pub fn return_type(&self) -> String {
@@ -155,7 +170,7 @@ impl OleMethodData {
     pub fn return_type_desc(&self) -> &TYPEDESC {
         unsafe { &self.func_desc.as_ref().elemdescFunc.tdesc }
     }
-    pub fn return_vtype(&self) -> VARENUM {
+    pub fn return_vtype(&self) -> VARTYPE {
         unsafe { self.func_desc.as_ref().elemdescFunc.tdesc.vt }
     }
     pub fn return_type_detail(&self) -> Vec<String> {
@@ -167,23 +182,23 @@ impl OleMethodData {
         );
         type_details
     }
-    pub fn funckind(&self) -> FUNCKIND {
+    pub fn funckind(&self) -> i32 {
         unsafe { self.func_desc.as_ref().funckind }
     }
-    pub fn invkind(&self) -> INVOKEKIND {
+    pub fn invkind(&self) -> i32 {
         unsafe { self.func_desc.as_ref().invkind }
     }
     pub fn invoke_kind(&self) -> &str {
         let invkind = self.invkind();
-        if invkind.0 & INVOKE_PROPERTYGET.0 != 0 && invkind.0 & INVOKE_PROPERTYPUT.0 != 0 {
+        if invkind & INVOKE_PROPERTYGET != 0 && invkind & INVOKE_PROPERTYPUT != 0 {
             "PROPERTY"
-        } else if invkind.0 & INVOKE_PROPERTYGET.0 != 0 {
+        } else if invkind & INVOKE_PROPERTYGET != 0 {
             "PROPERTYGET"
-        } else if invkind.0 & INVOKE_PROPERTYPUT.0 != 0 {
+        } else if invkind & INVOKE_PROPERTYPUT != 0 {
             "PROPERTYPUT"
-        } else if invkind.0 & INVOKE_PROPERTYPUTREF.0 != 0 {
+        } else if invkind & INVOKE_PROPERTYPUTREF != 0 {
             "PROPERTYPUTREF"
-        } else if invkind.0 & INVOKE_FUNC.0 != 0 {
+        } else if invkind & INVOKE_FUNC != 0 {
             "FUNC"
         } else {
             "UNKNOWN"
@@ -231,8 +246,12 @@ impl OleMethodData {
         let mut bstrs = vec![BSTR::default(); cmaxnames as usize];
         let mut len = 0;
         let result = unsafe {
-            self.typeinfo
-                .GetNames(self.func_desc.as_ref().memid, &mut bstrs, &mut len)
+            self.typeinfo.GetNames(
+                self.func_desc.as_ref().memid,
+                bstrs.as_mut_ptr(),
+                cmaxnames,
+                &mut len,
+            )
         };
 
         if result.is_err() {
@@ -245,7 +264,7 @@ impl OleMethodData {
                 let param = {
                     match String::try_from(&bstrs[i as usize]) {
                         Err(error) => Err(error.into()),
-                        Ok(str) => OleParamData::make(self, self.index, i - 1, str)
+                        Ok(str) => OleParamData::make(self, self.index, i - 1, str),
                     }
                 };
                 params.push(param);
@@ -259,7 +278,13 @@ impl OleMethodData {
     pub fn event_interface(&self) -> Result<Option<String>> {
         if self.is_event() {
             let mut name = BSTR::default();
-            ole_docinfo_from_type(&self.typeinfo, Some(&mut name), None, ptr::null_mut(), None)?;
+            ole_docinfo_from_type(
+                &self.typeinfo,
+                &mut name,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )?;
             return Ok(Some(String::try_from(name)?));
         }
         Ok(None)
@@ -274,7 +299,7 @@ impl OleMethodData {
         unsafe { self.func_desc.as_ref() }
     }
     pub fn get_ref_type_info(&self, href: u32) -> Result<ITypeInfo> {
-        Ok(unsafe { self.typeinfo.GetRefTypeInfo(href)? })
+        Ok(unsafe { self.typeinfo.GetRefTypeInfo(HREFTYPE(href))? })
     }
 }
 
@@ -333,7 +358,7 @@ fn ole_methods_sub(
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::{Com::INVOKEKIND, Variant::VARENUM};
+    use windows::Win32::{oaidl::DISPID, wtypes::VARTYPE};
 
     #[test]
     fn test_win32ole_method() {
@@ -386,8 +411,8 @@ mod tests {
         assert_eq!(m_open.return_type(), "VOID");
         assert_eq!(m_namespace.return_type(), "Folder");
 
-        assert_eq!(m_open.return_vtype(), VARENUM(24));
-        assert_eq!(m_namespace.return_vtype(), VARENUM(26));
+        assert_eq!(m_open.return_vtype(), VARTYPE(24));
+        assert_eq!(m_namespace.return_vtype(), VARTYPE(26));
 
         assert_eq!(m_open.return_type_detail(), ["VOID"]);
         assert_eq!(
@@ -399,8 +424,8 @@ mod tests {
         assert_eq!(m_namespace.invoke_kind(), "FUNC");
         assert_eq!(m_parent.invoke_kind(), "PROPERTYGET");
 
-        assert_eq!(m_namespace.invkind(), INVOKEKIND(1));
-        assert_eq!(m_parent.invkind(), INVOKEKIND(2));
+        assert_eq!(m_namespace.invkind(), 1);
+        assert_eq!(m_parent.invkind(), 2);
 
         assert!(m_namespace.helpstring().is_ok());
         assert_eq!(
@@ -416,7 +441,7 @@ mod tests {
         assert!(m_file_name.helpcontext().is_ok());
         assert_eq!(m_file_name.helpcontext().unwrap(), 2181996);
 
-        assert_eq!(m_namespace.dispid(), 1610743810);
+        assert_eq!(m_namespace.dispid(), DISPID(1610743810));
 
         assert!(m_invoke.offset_vtbl().is_ok());
         assert_eq!(m_invoke.offset_vtbl().unwrap(), 48);

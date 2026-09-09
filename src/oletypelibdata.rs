@@ -6,28 +6,22 @@ use std::{
 };
 
 use crate::{
+    OleTypeData,
     error::{Error, OleError, Result},
     oledata::reg_get_val,
     types::{OleClassNames, TypeInfos},
-    OleTypeData,
 };
 use windows::{
-    core::{BSTR, GUID, PCWSTR},
     Win32::{
-        Foundation::E_UNEXPECTED,
-        Globalization::GetUserDefaultLCID,
-        System::{
-            Com::{ITypeInfo, ITypeLib, SYSKIND, TLIBATTR},
-            Environment::ExpandEnvironmentStringsW,
-            Ole::{
-                LoadTypeLibEx, QueryPathOfRegTypeLib, LIBFLAG_FHIDDEN, LIBFLAG_FRESTRICTED,
-                REGKIND_NONE,
-            },
-        },
+        oaidl::{ITypeInfo, ITypeLib, LIBFLAG_FHIDDEN, LIBFLAG_FRESTRICTED, SYSKIND, TLIBATTR},
+        oleauto::{LoadTypeLibEx, QueryPathOfRegTypeLib, REGKIND_NONE},
+        processenv::ExpandEnvironmentStringsW,
+        winnls::GetUserDefaultLCID,
+        winnt::LCID,
     },
+    core::{BSTR, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
 };
-use windows_core::HSTRING;
-use windows_registry::{Key, CLASSES_ROOT};
+use windows_registry::{CLASSES_ROOT, Key};
 
 fn isdigit(c: char) -> bool {
     c.is_ascii_digit()
@@ -244,8 +238,8 @@ impl OleTypeLibData {
         let lib_flags = self.lib_flags();
 
         lib_flags == 0
-            || lib_flags & LIBFLAG_FRESTRICTED.0 as u16 != 0
-            || lib_flags & LIBFLAG_FHIDDEN.0 as u16 != 0
+            || lib_flags & LIBFLAG_FRESTRICTED as u16 != 0
+            || lib_flags & LIBFLAG_FHIDDEN as u16 != 0
     }
     pub fn ole_types(&self) -> Vec<Result<OleTypeData>> {
         ole_types_from_typelib(&self.typelib)
@@ -253,7 +247,7 @@ impl OleTypeLibData {
     pub fn lib_flags(&self) -> u16 {
         unsafe { self.tlib_attr.as_ref().wLibFlags }
     }
-    pub fn lcid(&self) -> u32 {
+    pub fn lcid(&self) -> LCID {
         unsafe { self.tlib_attr.as_ref().lcid }
     }
     pub fn syskind(&self) -> SYSKIND {
@@ -270,7 +264,7 @@ impl TryFrom<&ITypeInfo> for OleTypeLibData {
     fn try_from(typeinfo: &ITypeInfo) -> Result<OleTypeLibData> {
         let mut typelib = None;
         let mut index = 0;
-        unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index) }?;
+        unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index).ok() }?;
         let typelib = typelib.unwrap();
         let name = library_name_from_typelib(&typelib)?;
         let tlib_attr = unsafe { typelib.GetLibAttr() }?;
@@ -379,11 +373,19 @@ fn typelib_file_from_clsid<P: AsRef<str>>(ole: P) -> Result<PathBuf> {
     match typelib {
         Ok(typelib) => {
             let typelib_hstring = HSTRING::from(&typelib);
-            let len = unsafe { ExpandEnvironmentStringsW(&typelib_hstring, None) };
-            let mut path = vec![0; len as usize + 1];
-            unsafe { ExpandEnvironmentStringsW(&typelib_hstring, Some(&mut path)) };
-            let path = PathBuf::from(String::from_utf16(&path)?);
-            Ok(path)
+            let ret = unsafe { ExpandEnvironmentStringsW(&typelib_hstring, None, 0) };
+            // Documentation says that if the function fails, the return value is zero. If the buffer is too small,
+            // the return value is the required size, in characters, including the null-terminating character.
+            // If the function fails, the return value is zero. To get extended error information, call GetLastError.
+            if ret == 0 {
+                let error = windows::core::Error::from_thread();
+                Err(error.into())
+            } else {
+                let path = PWSTR::from_raw(vec![0; ret as usize].as_mut_ptr());
+                unsafe { ExpandEnvironmentStringsW(&typelib_hstring, Some(path), ret) };
+                let path = PathBuf::from(unsafe { path.to_string() }?);
+                Ok(path)
+            }
         }
         Err(error) => Err(error.into()),
     }
@@ -425,7 +427,10 @@ pub fn oletypelib_path(guid: &str, version: &str) -> Option<Result<PathBuf>> {
 pub fn oletypelib_from_guid(guid: &str, version: &str) -> Result<ITypeLib> {
     let path = oletypelib_path(guid, version);
     let Some(path) = path else {
-        return Err(windows::core::Error::from(E_UNEXPECTED).into());
+        return Err(windows::core::Error::from_hresult(HRESULT(
+            /* E_UNEXPECTED */ 0x8000FFFF,
+        ))
+        .into());
     };
     let path = path?;
     let path_hstring = HSTRING::from(path.as_path());
@@ -572,13 +577,33 @@ fn make_version_str(major: &str, minor: &str) -> Option<String> {
 
 fn name_from_typelib(typelib: &ITypeLib) -> Result<String> {
     let mut bstrname = BSTR::default();
-    unsafe { typelib.GetDocumentation(-1, None, Some(&mut bstrname), ptr::null_mut(), None) }?;
+    unsafe {
+        typelib
+            .GetDocumentation(
+                -1,
+                ptr::null_mut(),
+                &mut bstrname,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+            .ok()
+    }?;
     Ok(String::try_from(bstrname)?)
 }
 
 fn library_name_from_typelib(typelib: &ITypeLib) -> Result<String> {
     let mut bstrname = BSTR::default();
-    unsafe { typelib.GetDocumentation(-1, Some(&mut bstrname), None, ptr::null_mut(), None) }?;
+    unsafe {
+        typelib
+            .GetDocumentation(
+                -1,
+                &mut bstrname,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+            .ok()
+    }?;
     Ok(String::try_from(bstrname)?)
 }
 

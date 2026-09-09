@@ -1,6 +1,5 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let word =
-        win32ole::OleData::new("Word.Application", None, None).unwrap();
+    let word = win32ole::OleData::new("Word.Application", None, None).unwrap();
     let methods = word.ole_methods().unwrap();
     for method in methods.iter() {
         println!("{}", method.name());

@@ -1,36 +1,35 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr};
 
 use windows::{
-    core::{Interface, BSTR, GUID, PCWSTR},
     Win32::{
-        Foundation::{DISP_E_EXCEPTION, DISP_E_PARAMNOTFOUND, DISP_E_TYPEMISMATCH, ERROR_SUCCESS},
-        Globalization::GetUserDefaultLCID,
-        System::{
-            Com::{
-                CLSIDFromProgID, CLSIDFromString, CoCreateInstanceEx, CoGetClassObject,
-                CreateBindCtx, IDispatch, ITypeInfo, ITypeLib, MkParseDisplayName,
-                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CLSCTX_REMOTE_SERVER, COSERVERINFO,
-                DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
-                DISPPARAMS, EXCEPINFO, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
-                INVOKE_PROPERTYPUTREF, MULTI_QI,
-            },
-            Environment::ExpandEnvironmentStringsW,
-            Ole::{GetActiveObject, IClassFactory2, DISPID_PROPERTYPUT},
-            Registry::{RegConnectRegistryW, HKEY_LOCAL_MACHINE},
-            Variant::VARIANT,
+        CoCreateInstance, LSTATUS,
+        combaseapi::{CLSIDFromProgID, CLSIDFromString, CoCreateInstanceEx, CoGetClassObject},
+        oaidl::{
+            DISPID, DISPID_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch, INVOKE_FUNC,
+            INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib,
+            VARIANT,
         },
+        objbase::{CreateBindCtx, MkParseDisplayName},
+        objidlbase::{COSERVERINFO, MULTI_QI},
+        ocidl::IClassFactory2,
+        oleauto::{DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, GetActiveObject},
+        processenv::ExpandEnvironmentStringsW,
+        winnls::GetUserDefaultLCID,
+        winnt::LCID,
+        winreg::{HKEY_LOCAL_MACHINE, RegConnectRegistryW},
+        wtypesbase::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CLSCTX_REMOTE_SERVER},
     },
+    core::{BSTR, GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR},
 };
-use windows_core::{HSTRING, PWSTR};
 use windows_registry::{Key, Type};
 
 use crate::{
+    OleTypeData, OleTypeLibData,
     error::{ComArgumentErrorType, Error, OleError, Result},
     ole_initialized,
-    olemethoddata::{ole_methods_from_typeinfo, OleMethodData},
+    olemethoddata::{OleMethodData, ole_methods_from_typeinfo},
     types::OleClassNames,
-    util::{create_instance, get_class_id},
-    OleTypeData, OleTypeLibData,
+    util::get_class_id,
 };
 
 /*#[inline]
@@ -71,7 +70,8 @@ impl OleData {
         let result = match license {
             None => {
                 /* get IDispatch interface */
-                create_instance(&clsid)
+                let flags = CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER;
+                unsafe { CoCreateInstance(&clsid, None, flags) }
             }
             Some(license) => {
                 let class_factory: IClassFactory2 = unsafe {
@@ -116,7 +116,7 @@ impl OleData {
         let clsid = clsid.unwrap();
 
         let mut unknown = None;
-        let result = unsafe { GetActiveObject(&clsid, None, &mut unknown) };
+        let result = unsafe { GetActiveObject(&clsid, ptr::null_mut(), &mut unknown).ok() };
         if let Err(error) = result {
             return Err(
                 OleError::runtime(error, format!("OLE server `{svr_name}` not running")).into(),
@@ -135,7 +135,7 @@ impl OleData {
 
         Ok(OleData { dispatch })
     }
-    pub fn get_ids_of_names<H: Into<HSTRING> + Copy>(&self, names: &[H]) -> Result<Vec<i32>> {
+    pub fn get_ids_of_names<H: Into<HSTRING> + Copy>(&self, names: &[H]) -> Result<Vec<DISPID>> {
         let namelen = names.len();
         let mut wnames = vec![PCWSTR::null(); namelen];
         for i in 0..namelen {
@@ -144,17 +144,14 @@ impl OleData {
         }
         let mut dispids = vec![0; namelen];
 
-        unsafe {
+        Ok(unsafe {
             self.dispatch.GetIDsOfNames(
                 &GUID::zeroed(),
                 wnames.as_ptr(),
                 wnames.len() as u32,
                 GetUserDefaultLCID(),
-                dispids.as_mut_ptr()
             )
-        }?;
-
-        Ok(dispids)
+        }?)
     }
     pub fn responds_to<H: Into<HSTRING>>(&self, method: H) -> bool {
         let method = method.into();
@@ -163,13 +160,7 @@ impl OleData {
 
         unsafe {
             self.dispatch
-                .GetIDsOfNames(
-                    &GUID::zeroed(),
-                    methods.as_ptr(),
-                    1,
-                    GetUserDefaultLCID(),
-                    dispids.as_mut_ptr(),
-                )
+                .GetIDsOfNames(&GUID::zeroed(), methods.as_ptr(), 1, GetUserDefaultLCID())
                 .is_ok()
         }
     }
@@ -197,27 +188,37 @@ impl OleData {
     }
     pub fn ole_methods(&self) -> Result<Vec<OleMethodData>> {
         self.raw_ole_methods(
-            INVOKE_FUNC.0 | INVOKE_PROPERTYGET.0 | INVOKE_PROPERTYPUT.0 | INVOKE_PROPERTYPUTREF.0,
+            INVOKE_FUNC | INVOKE_PROPERTYGET | INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF,
         )
     }
     pub fn ole_get_methods(&self) -> Result<Vec<OleMethodData>> {
-        self.raw_ole_methods(INVOKE_PROPERTYGET.0)
+        self.raw_ole_methods(INVOKE_PROPERTYGET)
     }
     pub fn ole_put_methods(&self) -> Result<Vec<OleMethodData>> {
-        self.raw_ole_methods(INVOKE_PROPERTYPUT.0 | INVOKE_PROPERTYPUTREF.0)
+        self.raw_ole_methods(INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)
     }
     pub fn ole_func_methods(&self) -> Result<Vec<OleMethodData>> {
-        self.raw_ole_methods(INVOKE_FUNC.0)
+        self.raw_ole_methods(INVOKE_FUNC)
     }
     fn typeinfo_from_ole(&self) -> Result<ITypeInfo> {
         let typeinfo = self.get_type_info()?;
 
         let mut bstrname = BSTR::default();
-        unsafe { typeinfo.GetDocumentation(-1, Some(&mut bstrname), None, ptr::null_mut(), None)? };
+        unsafe {
+            typeinfo
+                .GetDocumentation(
+                    DISPID(-1),
+                    &mut bstrname,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+                .ok()?
+        };
         let type_ = bstrname;
         let mut typelib: Option<ITypeLib> = None;
         let mut i = 0;
-        let result = unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut i) };
+        let result = unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut i).ok() };
         if let Err(error) = result {
             return Err(OleError::interface(error, "failed to GetContainingTypeLib").into());
         };
@@ -244,7 +245,11 @@ impl OleData {
         let iid = match unsafe { CLSIDFromString(&str_iid) } {
             Ok(guid) => guid,
             Err(error) => {
-                return Err(OleError::runtime(error, format!("invalid iid: `{}`", str_iid.display())).into())
+                return Err(OleError::runtime(
+                    error,
+                    format!("invalid iid: `{}`", str_iid.display()),
+                )
+                .into());
             }
         };
         let mut dispatch_interface = ptr::null_mut();
@@ -280,7 +285,7 @@ impl OleData {
         &self,
         name: H,
         dp: &mut DISPPARAMS,
-        flags: DISPATCH_FLAGS,
+        flags: u16,
     ) -> Result<VARIANT> {
         let ids = self.get_ids_of_names(&[name])?;
 
@@ -289,27 +294,31 @@ impl OleData {
         let mut result = VARIANT::default();
 
         let res = unsafe {
-            self.dispatch.Invoke(
-                ids[0],
-                &GUID::zeroed(),
-                0x0800, /*LOCALE_SYSTEM_DEFAULT*/
-                flags,
-                dp,
-                Some(&mut result),
-                Some(&mut excep),
-                Some(&mut arg_err),
-            )
+            self.dispatch
+                .Invoke(
+                    ids[0],
+                    &GUID::zeroed(),
+                    LCID(0x0800), /*LOCALE_SYSTEM_DEFAULT*/
+                    flags,
+                    dp,
+                    Some(&mut result),
+                    Some(&mut excep),
+                    Some(&mut arg_err),
+                )
+                .ok()
         };
 
         match res {
             Ok(()) => Ok(result),
             Err(e) => Err(match e.code() {
-                DISP_E_EXCEPTION => Error::Exception(excep),
-                DISP_E_TYPEMISMATCH => Error::IDispatchArgument {
+                /* DISP_E_EXCEPTION */ HRESULT(0x80020009) => Error::Exception(excep),
+                /* DISP_E_TYPEMISMATCH */
+                HRESULT(0x80020005) => Error::IDispatchArgument {
                     error_type: ComArgumentErrorType::TypeMismatch,
                     arg_err,
                 },
-                DISP_E_PARAMNOTFOUND => Error::IDispatchArgument {
+                /* DISP_E_PARAMNOTFOUND */
+                HRESULT(0x80020004) => Error::IDispatchArgument {
                     error_type: ComArgumentErrorType::ParameterNotFound,
                     arg_err,
                 },
@@ -322,7 +331,7 @@ impl OleData {
     ///
     pub fn get(&self, name: &str) -> Result<VARIANT> {
         let mut dp = DISPPARAMS::default();
-        self.invoke(name, &mut dp, DISPATCH_PROPERTYGET)
+        self.invoke(name, &mut dp, DISPATCH_PROPERTYGET as u16)
     }
 
     /// Set a property on a COM object
@@ -334,9 +343,9 @@ impl OleData {
             cNamedArgs: 1,
             ..Default::default()
         };
-        let mut id = DISPID_PROPERTYPUT;
+        let mut id = DISPID(DISPID_PROPERTYPUT);
         dp.rgdispidNamedArgs = &mut id as *mut _;
-        self.invoke(name, &mut dp, DISPATCH_PROPERTYPUT)?;
+        self.invoke(name, &mut dp, DISPATCH_PROPERTYPUT as u16)?;
         Ok(())
     }
 
@@ -347,7 +356,7 @@ impl OleData {
         let args: Vec<VARIANT> = args.into_iter().rev().collect();
         dp.cArgs = args.len() as u32;
         dp.rgvarg = args.as_ptr() as *mut _;
-        self.invoke(name, &mut dp, DISPATCH_METHOD)
+        self.invoke(name, &mut dp, DISPATCH_METHOD as u16)
     }
 }
 
@@ -360,11 +369,19 @@ pub unsafe fn reg_get_val<N: AsRef<PCWSTR>>(key: &Key, subkey: N) -> Result<Stri
     };
     let data = HSTRING::from(key.get_string(&subkey)?);
     if ty == Type::ExpandString {
-        let len = unsafe { ExpandEnvironmentStringsW(&data, None) };
-        let mut expanded_data = vec![0; len as usize + 1];
-        unsafe { ExpandEnvironmentStringsW(&data, Some(&mut expanded_data)) };
-        let expanded_data_string = String::from_utf16_lossy(&expanded_data);
-        return Ok(expanded_data_string);
+        let ret = unsafe { ExpandEnvironmentStringsW(&data, None, 0) };
+        // Documentation says that if the function fails, the return value is zero. If the buffer is too small,
+        // the return value is the required size, in characters, including the null-terminating character.
+        // If the function fails, the return value is zero. To get extended error information, call GetLastError.
+        if ret == 0 {
+            let error = windows::core::Error::from_thread();
+            return Err(error.into());
+        } else {
+            let expanded_data = PWSTR::from_raw(vec![0; ret as usize].as_mut_ptr());
+            unsafe { ExpandEnvironmentStringsW(&data, Some(expanded_data), ret) };
+            let expanded_data_string = String::from_utf16_lossy(unsafe { expanded_data.as_wide() });
+            return Ok(expanded_data_string);
+        }
     }
     Ok(String::try_from(data)?)
 }
@@ -384,7 +401,7 @@ fn ole_bind_obj<H: Into<HSTRING>>(
     let bind_ctx = bind_ctx.unwrap();
     let mut moniker = None;
 
-    let result = unsafe { MkParseDisplayName(&bind_ctx, &buf, &mut eaten, &mut moniker) };
+    let result = unsafe { MkParseDisplayName(&bind_ctx, &buf, &mut eaten, &mut moniker).ok() };
     if let Err(error) = result {
         return Err(
             OleError::runtime(error, "failed to parse display name of moniker `{buf}`").into(),
@@ -404,8 +421,9 @@ fn clsid_from_remote<H: Into<HSTRING>, S: AsRef<str>>(host: H, com: S) -> Result
     let host = host.into();
     let hlm = ptr::null_mut();
     let result = unsafe { RegConnectRegistryW(&host, HKEY_LOCAL_MACHINE, hlm) };
-    if result != ERROR_SUCCESS {
-        return Err(result.into());
+    if result != LSTATUS(0) {
+        let hresult = ((result.0 as u32 & 0x0000_FFFF) | 0x8007_0000) as i32;
+        return Err(windows::core::Error::from_hresult(HRESULT(hresult)).into());
     };
     let mut subkey = String::from("SOFTWARE\\Classes\\");
     subkey.push_str(com.as_ref());
@@ -474,8 +492,9 @@ fn ole_create_dcom<S: AsRef<str>>(ole: S, host: S) -> Result<OleData> {
         ..Default::default()
     };
     let mut multi_qi_arr = vec![multi_qi; 1];
-    let result =
-        unsafe { CoCreateInstanceEx(&clsid, None, clsctx, Some(&serverinfo), &mut multi_qi_arr) };
+    let result = unsafe {
+        CoCreateInstanceEx(&clsid, None, clsctx, Some(&serverinfo), &mut multi_qi_arr).ok()
+    };
     if let Err(error) = result {
         return Err(OleError::runtime(
             error,
