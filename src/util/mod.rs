@@ -12,7 +12,7 @@ use windows::{
         oaidl::{ITypeInfo, ITypeLib, TYPEDESC},
         objbase::COINIT_MULTITHREADED,
         ole2::{OleInitialize, OleUninitialize},
-        wtypes::{VARTYPE, VT_PTR, VT_SAFEARRAY},
+        wtypes::{VT_PTR, VT_SAFEARRAY},
     },
     core::{BSTR, GUID, HRESULT, HSTRING},
 };
@@ -36,7 +36,7 @@ thread_local!(static OLE_INITIALIZED: OleInitialized = {
             OleInitialize(ptr::null_mut())
         };
         match result {
-            HRESULT(0) | /*RPC_E_CHANGED_MODE*/ HRESULT(0x80010106) => {
+            HRESULT(0) | /*RPC_E_CHANGED_MODE*/ HRESULT(-2147417850) => {
                 OleInitialized {
                     result: result.ok(),
                     _ptr: PhantomData,
@@ -83,9 +83,9 @@ pub fn get_class_id<S: AsRef<str>>(s: S) -> Result<GUID> {
     let prog_id = HSTRING::from(prog_id);
 
     unsafe {
-        match CLSIDFromProgID(&prog_id) {
+        match CLSIDFromProgID(prog_id.as_ptr()) {
             Ok(guid) => Ok(guid),
-            Err(_error) => match CLSIDFromString(&prog_id) {
+            Err(_error) => match CLSIDFromString(prog_id.as_ptr()) {
                 Ok(guid) => Ok(guid),
                 Err(error) => Err(OleError::runtime(
                     error,
@@ -102,7 +102,7 @@ pub fn ole_typedesc2val(
     typedesc: &TYPEDESC,
     mut typedetails: Option<&mut Vec<String>>,
 ) -> String {
-    let vt = typedesc.vt.0;
+    let vt = typedesc.vt;
     let typestr = match vt {
         2 => "I2".into(),
         3 => "I4".into(),
@@ -158,7 +158,7 @@ pub fn ole_typedesc2val(
         36 => "RECORD".into(),
         _ => {
             let typestr: String = "Unknown Type ".into();
-            format!("{}{}", typestr, typedesc.vt.0)
+            format!("{}{}", typestr, typedesc.vt)
         }
     };
     if let Some(typedetails) = typedetails {
@@ -174,7 +174,7 @@ pub fn ole_ptrtype2val(
 ) -> String {
     let mut type_ = "".into();
 
-    if typedesc.vt == VARTYPE(VT_PTR as u16) || typedesc.vt == VARTYPE(VT_SAFEARRAY as u16) {
+    if typedesc.vt == VT_PTR as u16 || typedesc.vt == VT_SAFEARRAY as u16 {
         type_ = ole_typedesc2val(
             typeinfo,
             unsafe { &*typedesc.Anonymous.lptdesc },

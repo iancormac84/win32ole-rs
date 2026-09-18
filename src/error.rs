@@ -216,7 +216,7 @@ fn ole_excepinfo2msg(excepinfo: &EXCEPINFO) -> String {
         String::new()
     };
     let mut msg = if excepinfo.wCode == 0 {
-        format!("\n    OLE error code: {} in ", excepinfo.scode.0)
+        format!("\n    OLE error code: {} in ", excepinfo.scode)
     } else {
         format!("\n    OLE error code: {} in ", excepinfo.wCode)
     };

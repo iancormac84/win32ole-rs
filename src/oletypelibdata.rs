@@ -105,7 +105,7 @@ impl OleTypeLibData {
         }
         if typelibdata.is_err() {
             let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(&typelib_hstring, REGKIND_NONE) };
+            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
             if let Ok(typelib) = typelib {
                 let name = name_from_typelib(&typelib);
                 let tlib_attr = unsafe { typelib.GetLibAttr() }?;
@@ -135,7 +135,7 @@ impl OleTypeLibData {
         }
         if typelibdata.is_err() {
             let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(&typelib_hstring, REGKIND_NONE) };
+            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
             if let Ok(typelib) = typelib {
                 let name = name_from_typelib(&typelib);
                 let tlib_attr = unsafe { typelib.GetLibAttr() }?;
@@ -166,7 +166,7 @@ impl OleTypeLibData {
         }
         if typelibdata.is_err() {
             let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(&typelib_hstring, REGKIND_NONE) };
+            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
             if let Ok(typelib) = typelib {
                 let name = name_from_typelib(&typelib);
                 let tlib_attr = unsafe { typelib.GetLibAttr() }?;
@@ -428,13 +428,13 @@ pub fn oletypelib_from_guid(guid: &str, version: &str) -> Result<ITypeLib> {
     let path = oletypelib_path(guid, version);
     let Some(path) = path else {
         return Err(windows::core::Error::from_hresult(HRESULT(
-            /* E_UNEXPECTED */ 0x8000FFFF,
+            /* E_UNEXPECTED */ -2147418113,
         ))
         .into());
     };
     let path = path?;
     let path_hstring = HSTRING::from(path.as_path());
-    let result = unsafe { LoadTypeLibEx(&path_hstring, REGKIND_NONE) };
+    let result = unsafe { LoadTypeLibEx(path_hstring.as_ptr(), REGKIND_NONE) };
     match result {
         Ok(typelib) => Ok(typelib),
         Err(error) => Err(error.into()),

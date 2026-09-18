@@ -184,7 +184,7 @@ impl<'a> Iterator for ReferencedTypes<'a> {
 
             Some(Ok(TypeImplDesc::new(
                 ref_type_info,
-                ref_type.0,
+                ref_type,
                 self.method_index,
                 impl_type_flags as u32,
             )))

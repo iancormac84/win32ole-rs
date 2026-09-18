@@ -15,7 +15,7 @@ use windows::{
     Win32::{
         combaseapi::{ProgIDFromCLSID, StringFromGUID2},
         oaidl::{
-            DISPID, HREFTYPE, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC,
+            IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC,
             INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib,
             TKIND_ALIAS, TYPEATTR, TYPEFLAG_FHIDDEN, TYPEFLAG_FRESTRICTED, TYPEKIND,
         },
@@ -35,7 +35,7 @@ impl OleTypeData {
         ole_initialized();
         let file = typelib_file(&typelib)?;
         let file_hstring = HSTRING::from(file.as_path());
-        let typelib_iface = unsafe { LoadTypeLibEx(&file_hstring, REGKIND_NONE)? };
+        let typelib_iface = unsafe { LoadTypeLibEx(file_hstring.as_ptr(), REGKIND_NONE)? };
         let maybe_typedata = oleclass_from_typelib(&typelib_iface, &oleclass)?;
         match maybe_typedata {
             Some(typedata) => Ok(typedata),
@@ -61,7 +61,7 @@ impl OleTypeData {
         unsafe {
             typeinfo
                 .GetDocumentation(
-                    DISPID(-1),
+                    -1,
                     &mut name,
                     ptr::null_mut(),
                     ptr::null_mut(),
@@ -168,7 +168,7 @@ impl OleTypeData {
     pub fn guid_str(&self) -> String {
         let buffer = PWSTR::from_raw(vec![0; 80].as_mut_ptr());
 
-        let len = unsafe { StringFromGUID2(&self.type_attr.as_ref().guid, buffer, 80) };
+        let len = unsafe { StringFromGUID2(&self.type_attr.as_ref().guid, buffer.as_ptr(), 80) };
         if len > 3 {
             unsafe { buffer.to_string().unwrap() }
         } else {
@@ -176,7 +176,7 @@ impl OleTypeData {
         }
     }
     pub fn progid(&self) -> Result<String> {
-        let result = unsafe { ProgIDFromCLSID(&self.guid())? };
+        let result = PWSTR::from_raw(unsafe { ProgIDFromCLSID(&self.guid())? });
         Ok(unsafe { result.to_string()? })
     }
     pub fn visible(&self) -> bool {
@@ -236,7 +236,7 @@ impl OleTypeData {
         &self.name
     }
     pub fn get_ref_type_info(&self, ref_type: u32) -> Result<OleTypeData> {
-        let ref_type_info = unsafe { self.typeinfo.GetRefTypeInfo(HREFTYPE(ref_type))? };
+        let ref_type_info = unsafe { self.typeinfo.GetRefTypeInfo(ref_type)? };
 
         OleTypeData::try_from(ref_type_info)
     }

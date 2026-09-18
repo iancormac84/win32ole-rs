@@ -2,7 +2,7 @@ use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr};
 
 use windows::{
     Win32::{
-        CoCreateInstance, LSTATUS,
+        CoCreateInstance,
         combaseapi::{CLSIDFromProgID, CLSIDFromString, CoCreateInstanceEx, CoGetClassObject},
         oaidl::{
             DISPID, DISPID_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch, INVOKE_FUNC,
@@ -15,7 +15,6 @@ use windows::{
         oleauto::{DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, GetActiveObject},
         processenv::ExpandEnvironmentStringsW,
         winnls::GetUserDefaultLCID,
-        winnt::LCID,
         winreg::{HKEY_LOCAL_MACHINE, RegConnectRegistryW},
         wtypesbase::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CLSCTX_REMOTE_SERVER},
     },
@@ -67,19 +66,24 @@ impl OleData {
         /* get CLSID from OLE server name */
         let clsid = get_class_id(svr_name)?;
 
-        let result = match license {
+        let result: windows::core::Result<IDispatch> = match license {
             None => {
                 /* get IDispatch interface */
                 let flags = CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER;
                 unsafe { CoCreateInstance(&clsid, None, flags) }
             }
             Some(license) => {
-                let class_factory: IClassFactory2 = unsafe {
-                    CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, None)?
+                let class_factory: *mut IClassFactory2 = ptr::null_mut();
+                let res = unsafe {
+                    CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, None, &IClassFactory2::IID, class_factory as *mut _).ok()
                 };
-                let license = license.as_ref();
-                let bstrkey = BSTR::from(license);
-                unsafe { class_factory.CreateInstanceLic(None, None, &bstrkey) }
+                if res.is_ok() {
+                    let license = license.as_ref();
+                    let bstrkey = BSTR::from(license);
+                    unsafe { (&*class_factory).CreateInstanceLic(None, None, &bstrkey) }
+                } else {
+                    Err(res.unwrap_err())
+                }
             }
         };
 
@@ -135,12 +139,12 @@ impl OleData {
 
         Ok(OleData { dispatch })
     }
-    pub fn get_ids_of_names<H: Into<HSTRING> + Copy>(&self, names: &[H]) -> Result<Vec<DISPID>> {
+    /*pub fn get_ids_of_names<S: Into<String>>(&self, names: &[S]) -> Result<Vec<DISPID>> {
         let namelen = names.len();
-        let mut wnames = vec![PCWSTR::null(); namelen];
+        let mut wnames = vec![ptr::null_mut(); namelen];
         for i in 0..namelen {
             let a = &names[i].into();
-            wnames[i] = PCWSTR(a.as_ptr());
+            wnames[i] = a.encode_utf16().chain(Some(0)).collect::<Vec<u16>>().as_mut_ptr();
         }
         let mut dispids = vec![0; namelen];
 
@@ -152,11 +156,13 @@ impl OleData {
                 GetUserDefaultLCID(),
             )
         }?)
-    }
-    pub fn responds_to<H: Into<HSTRING>>(&self, method: H) -> bool {
+    }*/
+    pub fn responds_to<S: Into<String>>(&self, method: S) -> bool {
         let method = method.into();
-        let methods = [PCWSTR(method.as_ptr())];
-        let mut dispids = vec![0; 1];
+        let method_pwstr = PWSTR::from_raw(
+            method.encode_utf16().chain(Some(0)).collect::<Vec<u16>>().as_mut_ptr(),
+        );
+        let methods = [method_pwstr.as_ptr()];
 
         unsafe {
             self.dispatch
@@ -207,7 +213,7 @@ impl OleData {
         unsafe {
             typeinfo
                 .GetDocumentation(
-                    DISPID(-1),
+                    -1,
                     &mut bstrname,
                     ptr::null_mut(),
                     ptr::null_mut(),
@@ -242,7 +248,7 @@ impl OleData {
     }
     pub fn ole_query_interface<H: Into<HSTRING>>(&self, str_iid: H) -> Result<OleData> {
         let str_iid = str_iid.into();
-        let iid = match unsafe { CLSIDFromString(&str_iid) } {
+        let iid = match unsafe { CLSIDFromString(str_iid.as_ptr()) } {
             Ok(guid) => guid,
             Err(error) => {
                 return Err(OleError::runtime(
@@ -281,9 +287,9 @@ impl OleData {
         }
     }
 
-    pub fn invoke<H: Into<HSTRING> + Copy>(
+    /*pub fn invoke<S: Into<String>>(
         &self,
-        name: H,
+        name: S,
         dp: &mut DISPPARAMS,
         flags: u16,
     ) -> Result<VARIANT> {
@@ -298,7 +304,7 @@ impl OleData {
                 .Invoke(
                     ids[0],
                     &GUID::zeroed(),
-                    LCID(0x0800), /*LOCALE_SYSTEM_DEFAULT*/
+                    0x0800, /*LOCALE_SYSTEM_DEFAULT*/
                     flags,
                     dp,
                     Some(&mut result),
@@ -343,7 +349,7 @@ impl OleData {
             cNamedArgs: 1,
             ..Default::default()
         };
-        let mut id = DISPID(DISPID_PROPERTYPUT);
+        let mut id = DISPID_PROPERTYPUT;
         dp.rgdispidNamedArgs = &mut id as *mut _;
         self.invoke(name, &mut dp, DISPATCH_PROPERTYPUT as u16)?;
         Ok(())
@@ -357,7 +363,7 @@ impl OleData {
         dp.cArgs = args.len() as u32;
         dp.rgvarg = args.as_ptr() as *mut _;
         self.invoke(name, &mut dp, DISPATCH_METHOD as u16)
-    }
+    }*/
 }
 
 pub unsafe fn reg_get_val<N: AsRef<PCWSTR>>(key: &Key, subkey: N) -> Result<String> {
@@ -401,7 +407,7 @@ fn ole_bind_obj<H: Into<HSTRING>>(
     let bind_ctx = bind_ctx.unwrap();
     let mut moniker = None;
 
-    let result = unsafe { MkParseDisplayName(&bind_ctx, &buf, &mut eaten, &mut moniker).ok() };
+    let result = unsafe { MkParseDisplayName(&bind_ctx, buf.as_ptr(), &mut eaten, &mut moniker).ok() };
     if let Err(error) = result {
         return Err(
             OleError::runtime(error, "failed to parse display name of moniker `{buf}`").into(),
@@ -421,14 +427,14 @@ fn clsid_from_remote<H: Into<HSTRING>, S: AsRef<str>>(host: H, com: S) -> Result
     let host = host.into();
     let hlm = ptr::null_mut();
     let result = unsafe { RegConnectRegistryW(&host, HKEY_LOCAL_MACHINE, hlm) };
-    if result != LSTATUS(0) {
-        let hresult = ((result.0 as u32 & 0x0000_FFFF) | 0x8007_0000) as i32;
+    if result != 0 {
+        let hresult = ((result as u32 & 0x0000_FFFF) | 0x8007_0000) as i32;
         return Err(windows::core::Error::from_hresult(HRESULT(hresult)).into());
     };
     let mut subkey = String::from("SOFTWARE\\Classes\\");
     subkey.push_str(com.as_ref());
     subkey.push_str("\\CLSID");
-    let hlm = unsafe { Key::from_raw((*hlm).0) };
+    let hlm = unsafe { Key::from_raw(*hlm as _) };
     let result = hlm.open(subkey);
     if let Err(error) = result {
         Err(error.into())
@@ -440,7 +446,7 @@ fn clsid_from_remote<H: Into<HSTRING>, S: AsRef<str>>(host: H, com: S) -> Result
             if let Ok(type_) = type_ {
                 if type_ == Type::String {
                     let value_hstring = HSTRING::from(value);
-                    match unsafe { CLSIDFromString(&value_hstring) } {
+                    match unsafe { CLSIDFromString(value_hstring.as_ptr()) } {
                         Ok(guid) => Ok(guid),
                         Err(error) => Err(OleError::runtime(
                             error,
@@ -466,11 +472,11 @@ fn ole_create_dcom<S: AsRef<str>>(ole: S, host: S) -> Result<OleData> {
 
     let clsctx = CLSCTX_REMOTE_SERVER;
     let ole_hstring = HSTRING::from(ole);
-    let clsid = match unsafe { CLSIDFromProgID(&ole_hstring) } {
+    let clsid = match unsafe { CLSIDFromProgID(ole_hstring.as_ptr()) } {
         Ok(clsid) => Ok(clsid),
         Err(_) => match clsid_from_remote(host, ole) {
             Ok(clsid) => Ok(clsid),
-            Err(_) => unsafe { CLSIDFromString(&ole_hstring) },
+            Err(_) => unsafe { CLSIDFromString(ole_hstring.as_ptr()) },
         },
     };
 

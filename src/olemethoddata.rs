@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 use windows::{
     Win32::{
         oaidl::{
-            DISPID, FUNCDESC, HREFTYPE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
+            DISPID, FUNCDESC, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
             INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_COCLASS, TYPEATTR, TYPEDESC,
         },
         wtypes::VARTYPE,
@@ -299,7 +299,7 @@ impl OleMethodData {
         unsafe { self.func_desc.as_ref() }
     }
     pub fn get_ref_type_info(&self, href: u32) -> Result<ITypeInfo> {
-        Ok(unsafe { self.typeinfo.GetRefTypeInfo(HREFTYPE(href))? })
+        Ok(unsafe { self.typeinfo.GetRefTypeInfo(href)? })
     }
 }
 
@@ -358,8 +358,6 @@ fn ole_methods_sub(
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::{oaidl::DISPID, wtypes::VARTYPE};
-
     #[test]
     fn test_win32ole_method() {
         let ole_type = super::OleTypeData::new("Microsoft Shell Controls And Automation", "Shell");
@@ -411,8 +409,8 @@ mod tests {
         assert_eq!(m_open.return_type(), "VOID");
         assert_eq!(m_namespace.return_type(), "Folder");
 
-        assert_eq!(m_open.return_vtype(), VARTYPE(24));
-        assert_eq!(m_namespace.return_vtype(), VARTYPE(26));
+        assert_eq!(m_open.return_vtype(), 24);
+        assert_eq!(m_namespace.return_vtype(), 26);
 
         assert_eq!(m_open.return_type_detail(), ["VOID"]);
         assert_eq!(
@@ -441,7 +439,7 @@ mod tests {
         assert!(m_file_name.helpcontext().is_ok());
         assert_eq!(m_file_name.helpcontext().unwrap(), 2181996);
 
-        assert_eq!(m_namespace.dispid(), DISPID(1610743810));
+        assert_eq!(m_namespace.dispid(), 1610743810);
 
         assert!(m_invoke.offset_vtbl().is_ok());
         assert_eq!(m_invoke.offset_vtbl().unwrap(), 48);
