@@ -1,11 +1,12 @@
 use std::ptr::{self, NonNull};
 
-use windows::{
-    Win32::oaidl::{FUNCDESC, IMPLTYPEFLAG_FSOURCE, ITypeInfo, ITypeLib, TYPEATTR},
-    core::BSTR,
-};
+use windows::{Win32::System::Com::*, core::BSTR};
 
-use crate::{OleTypeData, olevariabledata::OleVariableData};
+use crate::{
+    OleTypeData,
+    olevariabledata::OleVariableData,
+    util::guards::{FuncDescGuard, TypeAttrGuard},
+};
 
 pub struct TypeInfos<'a> {
     typelib: &'a ITypeLib,
@@ -63,15 +64,13 @@ impl<'a> Iterator for OleClassNames<'a> {
 
         let mut bstrname = BSTR::default();
         let result = unsafe {
-            self.typelib
-                .GetDocumentation(
-                    self.index as i32,
-                    &mut bstrname,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-                .ok()
+            self.typelib.GetDocumentation(
+                self.index as i32,
+                Some(&mut bstrname),
+                None,
+                ptr::null_mut(),
+                None,
+            )
         };
         self.index += 1;
         if let Err(error) = result {
@@ -85,50 +84,38 @@ impl<'a> Iterator for OleClassNames<'a> {
 #[derive(Debug)]
 pub struct TypeImplDesc {
     typeinfo: ITypeInfo,
-    ref_type: u32,
     index: u32,
-    impl_type_flags: u32,
+    impl_type_flags: IMPLTYPEFLAGS,
 }
 impl TypeImplDesc {
-    pub fn new(typeinfo: ITypeInfo, ref_type: u32, index: u32, impl_type_flags: u32) -> Self {
+    pub fn new(typeinfo: ITypeInfo, index: u32, impl_type_flags: IMPLTYPEFLAGS) -> Self {
         TypeImplDesc {
             typeinfo,
-            ref_type,
             index,
             impl_type_flags,
         }
     }
-    pub fn typeinfo(&self) -> &ITypeInfo {
-        &self.typeinfo
-    }
     pub fn into_typeinfo(self) -> ITypeInfo {
         self.typeinfo
     }
-    pub fn ref_type(&self) -> u32 {
-        self.ref_type
-    }
     pub fn is_source(&self) -> bool {
-        self.impl_type_flags & IMPLTYPEFLAG_FSOURCE as u32 != 0
+        (self.impl_type_flags & IMPLTYPEFLAG_FSOURCE).0 != 0
     }
-    pub fn matches(&self, flags: u32) -> bool {
+    pub fn matches(&self, flags: IMPLTYPEFLAGS) -> bool {
         (self.impl_type_flags & flags) == flags
     }
-    pub fn name(&self) -> windows::core::Result<String> {
-        let funcdesc = unsafe { self.typeinfo.GetFuncDesc(self.index)? };
+    pub fn method_name(&self) -> windows::core::Result<String> {
+        let funcdesc = FuncDescGuard::new(self.typeinfo.clone(), self.index)?;
         let mut bstrname = BSTR::default();
-        let result = unsafe {
-            self.typeinfo
-                .GetDocumentation(
-                    (*funcdesc).memid,
-                    &mut bstrname,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-                .ok()
-        };
-        unsafe { self.typeinfo.ReleaseFuncDesc(funcdesc) };
-        result?;
+        unsafe {
+            self.typeinfo.GetDocumentation(
+                funcdesc.memid,
+                Some(&mut bstrname),
+                None,
+                ptr::null_mut(),
+                None,
+            )?;
+        }
         Ok(String::try_from(bstrname)?)
     }
 }
@@ -184,9 +171,8 @@ impl<'a> Iterator for ReferencedTypes<'a> {
 
             Some(Ok(TypeImplDesc::new(
                 ref_type_info,
-                ref_type,
                 self.method_index,
-                impl_type_flags as u32,
+                impl_type_flags,
             )))
         }
     }
@@ -194,7 +180,7 @@ impl<'a> Iterator for ReferencedTypes<'a> {
 
 pub struct Method {
     typeinfo: ITypeInfo,
-    func_desc: NonNull<FUNCDESC>,
+    func_desc: FuncDescGuard,
     bstrname: BSTR,
     index: u16,
 }
@@ -203,30 +189,28 @@ impl Method {
     pub fn name(&self) -> &BSTR {
         &self.bstrname
     }
-    pub fn deconstruct(self) -> (ITypeInfo, NonNull<FUNCDESC>, BSTR, u16) {
+    pub fn deconstruct(self) -> (ITypeInfo, FuncDescGuard, BSTR, u16) {
         (self.typeinfo, self.func_desc, self.bstrname, self.index)
     }
-    pub fn invkind_matches(&self, mask: i32) -> bool {
-        let invkind = unsafe { self.func_desc.as_ref().invkind };
-        invkind & mask != 0
+    pub fn invkind_matches(&self, mask: INVOKEKIND) -> bool {
+        (self.func_desc.invkind.0 & mask.0) != 0
     }
 }
 
 pub struct Methods<'a> {
     typeinfo: &'a ITypeInfo,
-    type_attr: NonNull<TYPEATTR>,
+    _type_attr: TypeAttrGuard,
     count: u16,
     index: u16,
 }
 
 impl<'a> Methods<'a> {
     pub fn new(typeinfo: &'a ITypeInfo) -> windows::core::Result<Self> {
-        let type_attr = unsafe { typeinfo.GetTypeAttr()? };
-        let type_attr = NonNull::new(type_attr).unwrap();
-        let count = unsafe { type_attr.as_ref().cFuncs };
+        let type_attr = TypeAttrGuard::new(typeinfo.clone())?;
+        let count = type_attr.cFuncs;
         Ok(Methods {
             typeinfo,
-            type_attr,
+            _type_attr: type_attr,
             count,
             index: 0,
         })
@@ -241,33 +225,27 @@ impl<'a> Iterator for Methods<'a> {
             return None;
         }
 
-        let funcdesc = unsafe { self.typeinfo.GetFuncDesc(self.index as u32) };
-        let Ok(funcdesc) = funcdesc else {
-            let funcdesc_err = funcdesc.unwrap_err();
-            self.index += 1;
-            return Some(Err(funcdesc_err));
-        };
-        let mut bstrname = BSTR::default();
-        let result = unsafe {
-            self.typeinfo
-                .GetDocumentation(
-                    (*funcdesc).memid,
-                    &mut bstrname,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-                .ok()
-        };
         let old_index = self.index;
         self.index += 1;
-        if let Err(error) = result {
-            unsafe { self.typeinfo.ReleaseFuncDesc(funcdesc) };
+        let funcdesc = match FuncDescGuard::new(self.typeinfo.clone(), u32::from(old_index)) {
+            Ok(fd) => fd,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut bstrname = BSTR::default();
+        if let Err(error) = unsafe {
+            self.typeinfo.GetDocumentation(
+                funcdesc.memid,
+                Some(&mut bstrname),
+                None,
+                ptr::null_mut(),
+                None,
+            )
+        } {
             Some(Err(error))
         } else {
             Some(Ok(Method {
                 typeinfo: self.typeinfo.clone(),
-                func_desc: NonNull::new(funcdesc).unwrap(),
+                func_desc: funcdesc,
                 bstrname,
                 index: old_index,
             }))
@@ -275,13 +253,7 @@ impl<'a> Iterator for Methods<'a> {
     }
 }
 
-impl<'a> Drop for Methods<'a> {
-    fn drop(&mut self) {
-        unsafe {
-            self.typeinfo.ReleaseTypeAttr(self.type_attr.as_ptr());
-        }
-    }
-}
+
 
 pub struct Variables<'a> {
     typeinfo: &'a ITypeInfo,
@@ -312,12 +284,11 @@ impl<'a> Iterator for Variables<'a> {
             self.index += 1;
             return Some(Err(var_desc.unwrap_err().into()));
         };
-        let mut rgbstrnames = vec![BSTR::default(); 1];
+        let mut rgbstrnames = [BSTR::default(); 1];
         let mut len = 0;
         let result = unsafe {
             self.typeinfo
-                .GetNames((*var_desc).memid, rgbstrnames.as_mut_ptr(), 1, &mut len)
-                .ok()
+                .GetNames((*var_desc).memid, &mut rgbstrnames, &mut len)
         };
         self.index += 1;
         if let Err(error) = result {
@@ -326,7 +297,10 @@ impl<'a> Iterator for Variables<'a> {
         } else {
             let name = match String::try_from(&rgbstrnames[0]) {
                 Ok(name) => name,
-                Err(error) => return Some(Err(error.into())),
+                Err(error) => {
+                    unsafe { self.typeinfo.ReleaseVarDesc(var_desc) };
+                    return Some(Err(error.into()));
+                }
             };
             let var_desc = NonNull::new(var_desc).unwrap();
             Some(Ok(OleVariableData::make(self.typeinfo, name, var_desc)))
@@ -334,19 +308,11 @@ impl<'a> Iterator for Variables<'a> {
     }
 }
 
-pub struct Parents<'a> {
-    typeinfo: &'a ITypeInfo,
-    count: u16,
-    index: u16,
-}
+pub struct Parents<'a>(ReferencedTypes<'a>);
 
 impl<'a> Parents<'a> {
     pub fn new(typeinfo: &'a ITypeInfo, attributes: &TYPEATTR) -> Self {
-        Parents {
-            typeinfo,
-            count: attributes.cImplTypes,
-            index: 0,
-        }
+        Parents(ReferencedTypes::new(typeinfo, attributes, 0))
     }
 }
 
@@ -354,20 +320,8 @@ impl<'a> Iterator for Parents<'a> {
     type Item = Result<OleTypeData, windows::core::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.count {
-            return None;
-        }
-
-        unsafe {
-            let result = self
-                .typeinfo
-                .GetRefTypeOfImplType(u32::from(self.index))
-                .and_then(|idx| self.typeinfo.GetRefTypeInfo(idx))
-                .and_then(|parent_type_info| OleTypeData::from_typeinfo(parent_type_info));
-
-            self.index += 1;
-
-            Some(result)
-        }
+        self.0
+            .next()
+            .map(|res| res.and_then(|desc| OleTypeData::from_typeinfo(desc.into_typeinfo())))
     }
 }

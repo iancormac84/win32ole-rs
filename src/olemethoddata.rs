@@ -3,28 +3,71 @@ use crate::{
     error::Result,
     oleparamdata::OleParamData,
     types::{Methods, Parents, ReferencedTypes},
-    util::{ole_docinfo_from_type, ole_typedesc2val},
-};
-use std::ptr::{self, NonNull};
-use windows::{
-    Win32::{
-        oaidl::{
-            DISPID, FUNCDESC, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
-            INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_COCLASS, TYPEATTR, TYPEDESC,
-        },
-        wtypes::VARTYPE,
+    util::{
+        guards::{FuncDescGuard, TypeAttrGuard},
+        ole_docinfo_from_type, ole_typedesc2val,
     },
+};
+use std::ptr;
+use windows::{
+    Win32::System::{Com::*, Variant::VARENUM},
     core::{BSTR, HSTRING},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokeKind {
+    Property,
+    PropertyGet,
+    PropertyPut,
+    PropertyPutRef,
+    Func,
+    Unknown,
+}
+
+impl InvokeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InvokeKind::Property => "PROPERTY",
+            InvokeKind::PropertyGet => "PROPERTYGET",
+            InvokeKind::PropertyPut => "PROPERTYPUT",
+            InvokeKind::PropertyPutRef => "PROPERTYPUTREF",
+            InvokeKind::Func => "FUNC",
+            InvokeKind::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+impl std::fmt::Display for InvokeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for InvokeKind {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for InvokeKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for InvokeKind {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
 pub struct OleMethodData {
     owner_typeinfo: Option<ITypeInfo>,
-    owner_type_attr: Option<NonNull<TYPEATTR>>,
+    owner_type_attr: Option<TypeAttrGuard>,
     typeinfo: ITypeInfo,
     name: String,
     index: u32,
-    func_desc: NonNull<FUNCDESC>,
+    func_desc: FuncDescGuard,
 }
 
 impl OleMethodData {
@@ -40,15 +83,13 @@ impl OleMethodData {
         if method.is_some() {
             return Ok(method);
         }
-        let type_attr = unsafe { typeinfo.GetTypeAttr()? };
-        let parents = Parents::new(&typeinfo, unsafe { &*type_attr });
-        for parent in parents.filter_map(|t| t.ok()) {
-            let method =
-                OleMethodData::maybe_find_and_create(Some(&typeinfo), parent.typeinfo(), name);
-            if let Ok(method) = method {
-                if method.is_some() {
-                    return Ok(method);
-                }
+        let type_attr = TypeAttrGuard::new(typeinfo.clone())?;
+        let parents = Parents::new(&typeinfo, &type_attr);
+        for parent in parents.flatten() {
+            if let Ok(Some(method)) =
+                OleMethodData::maybe_find_and_create(Some(&typeinfo), parent.typeinfo(), name)
+            {
+                return Ok(Some(method));
             }
         }
 
@@ -65,27 +106,21 @@ impl OleMethodData {
 
         let name_hstring = HSTRING::from(name);
 
-        for method in methods {
-            if let Ok(method) = method {
-                if *name_hstring == **method.name() {
-                    let (typeinfo, func_desc, bstrname, method_index) = method.deconstruct();
+        for method in methods.flatten() {
+            if *name_hstring == **method.name() {
+                let (typeinfo, func_desc, bstrname, method_index) = method.deconstruct();
 
-                    let owner_type_attr = if let Some(owner_typeinfo) = owner_typeinfo {
-                        let type_attr = unsafe { owner_typeinfo.GetTypeAttr()? };
-                        let type_attr = NonNull::new(type_attr).unwrap();
-                        Some(type_attr)
-                    } else {
-                        None
-                    };
-                    return Ok(Some(OleMethodData {
-                        owner_typeinfo: owner_typeinfo.cloned(),
-                        owner_type_attr,
-                        typeinfo,
-                        name: String::try_from(bstrname)?,
-                        index: method_index as u32,
-                        func_desc,
-                    }));
-                }
+                let owner_type_attr = owner_typeinfo
+                    .map(|owner| TypeAttrGuard::new(owner.clone()))
+                    .transpose()?;
+                return Ok(Some(OleMethodData {
+                    owner_typeinfo: owner_typeinfo.cloned(),
+                    owner_type_attr,
+                    typeinfo,
+                    name: String::try_from(bstrname)?,
+                    index: method_index as u32,
+                    func_desc,
+                }));
             }
         }
 
@@ -96,22 +131,21 @@ impl OleMethodData {
     }
     fn docinfo(
         &self,
-        name: *mut BSTR,
-        helpstr: *mut BSTR,
+        name: Option<*mut BSTR>,
+        helpstr: Option<*mut BSTR>,
         helpcontext: *mut u32,
-        helpfile: *mut BSTR,
+        helpfile: Option<*mut BSTR>,
     ) -> Result<()> {
-        Ok(unsafe {
-            self.typeinfo
-                .GetDocumentation(
-                    self.func_desc.as_ref().memid,
-                    name,
-                    helpstr,
-                    helpcontext,
-                    helpfile,
-                )
-                .ok()?
-        })
+        unsafe {
+            self.typeinfo.GetDocumentation(
+                self.func_desc.memid,
+                name,
+                helpstr,
+                helpcontext,
+                helpfile,
+            )?;
+        }
+        Ok(())
     }
     pub fn get_documentation(&self) -> Result<(String, String, u32, String)> {
         let mut strname = BSTR::default();
@@ -119,10 +153,10 @@ impl OleMethodData {
         let mut whelpcontext = 0;
         let mut strhelpfile = BSTR::default();
         self.docinfo(
-            &mut strname,
-            &mut strdocstring,
+            Some(&mut strname),
+            Some(&mut strdocstring),
             &mut whelpcontext,
-            &mut strhelpfile,
+            Some(&mut strhelpfile),
         )?;
         Ok((
             String::try_from(strname)?,
@@ -133,45 +167,30 @@ impl OleMethodData {
     }
     pub fn helpstring(&self) -> Result<String> {
         let mut helpstring = BSTR::default();
-        self.docinfo(
-            ptr::null_mut(),
-            &mut helpstring,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )?;
+        self.docinfo(None, Some(&mut helpstring), ptr::null_mut(), None)?;
         Ok(String::try_from(helpstring)?)
     }
     pub fn helpfile(&self) -> Result<String> {
         let mut helpfile = BSTR::default();
-        self.docinfo(
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut helpfile,
-        )?;
+        self.docinfo(None, None, ptr::null_mut(), Some(&mut helpfile))?;
         Ok(String::try_from(helpfile)?)
     }
     pub fn helpcontext(&self) -> Result<u32> {
         let mut helpcontext = 0;
-        self.docinfo(
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut helpcontext,
-            ptr::null_mut(),
-        )?;
+        self.docinfo(None, None, &mut helpcontext, None)?;
         Ok(helpcontext)
     }
-    pub fn dispid(&self) -> DISPID {
-        unsafe { self.func_desc.as_ref().memid }
+    pub fn dispid(&self) -> i32 {
+        self.func_desc.memid
     }
     pub fn return_type(&self) -> String {
         ole_typedesc2val(&self.typeinfo, self.return_type_desc(), None)
     }
     pub fn return_type_desc(&self) -> &TYPEDESC {
-        unsafe { &self.func_desc.as_ref().elemdescFunc.tdesc }
+        &self.func_desc.elemdescFunc.tdesc
     }
-    pub fn return_vtype(&self) -> VARTYPE {
-        unsafe { self.func_desc.as_ref().elemdescFunc.tdesc.vt }
+    pub fn return_vtype(&self) -> VARENUM {
+        self.func_desc.elemdescFunc.tdesc.vt
     }
     pub fn return_type_detail(&self) -> Vec<String> {
         let mut type_details = vec![];
@@ -182,47 +201,42 @@ impl OleMethodData {
         );
         type_details
     }
-    pub fn funckind(&self) -> i32 {
-        unsafe { self.func_desc.as_ref().funckind }
+    pub fn funckind(&self) -> FUNCKIND {
+        self.func_desc.funckind
     }
-    pub fn invkind(&self) -> i32 {
-        unsafe { self.func_desc.as_ref().invkind }
+    pub fn invkind(&self) -> INVOKEKIND {
+        self.func_desc.invkind
     }
-    pub fn invoke_kind(&self) -> &str {
+    pub fn invoke_kind(&self) -> InvokeKind {
         let invkind = self.invkind();
-        if invkind & INVOKE_PROPERTYGET != 0 && invkind & INVOKE_PROPERTYPUT != 0 {
-            "PROPERTY"
-        } else if invkind & INVOKE_PROPERTYGET != 0 {
-            "PROPERTYGET"
-        } else if invkind & INVOKE_PROPERTYPUT != 0 {
-            "PROPERTYPUT"
-        } else if invkind & INVOKE_PROPERTYPUTREF != 0 {
-            "PROPERTYPUTREF"
-        } else if invkind & INVOKE_FUNC != 0 {
-            "FUNC"
+        if invkind.0 & INVOKE_PROPERTYGET.0 != 0 && invkind.0 & INVOKE_PROPERTYPUT.0 != 0 {
+            InvokeKind::Property
+        } else if invkind.0 & INVOKE_PROPERTYGET.0 != 0 {
+            InvokeKind::PropertyGet
+        } else if invkind.0 & INVOKE_PROPERTYPUT.0 != 0 {
+            InvokeKind::PropertyPut
+        } else if invkind.0 & INVOKE_PROPERTYPUTREF.0 != 0 {
+            InvokeKind::PropertyPutRef
+        } else if invkind.0 & INVOKE_FUNC.0 != 0 {
+            InvokeKind::Func
         } else {
-            "UNKNOWN"
+            InvokeKind::Unknown
         }
     }
     pub fn is_event(&self) -> bool {
-        if self.owner_typeinfo.is_none() {
+        let (Some(owner_info), Some(owner_attr)) =
+            (&self.owner_typeinfo, &self.owner_type_attr)
+        else {
             return false;
-        }
-        if self.owner_type_attr.is_none() {
-            return false;
-        }
-        if unsafe { self.owner_type_attr.unwrap().as_ref().typekind } != TKIND_COCLASS {
+        };
+        if owner_attr.typekind != TKIND_COCLASS {
             return false;
         }
         let mut event = false;
-        let referenced_types = ReferencedTypes::new(
-            self.owner_typeinfo.as_ref().unwrap(),
-            unsafe { self.owner_type_attr.unwrap().as_ref() },
-            self.index,
-        );
+        let referenced_types = ReferencedTypes::new(owner_info, owner_attr, self.index);
         for referenced_type in referenced_types.filter_map(|t| t.ok()) {
             if referenced_type.is_source() {
-                let name = referenced_type.name();
+                let name = referenced_type.method_name();
                 let Ok(name) = name else {
                     continue;
                 };
@@ -241,86 +255,71 @@ impl OleMethodData {
         self.index
     }
     pub fn params(&self) -> Vec<Result<OleParamData>> {
-        let cparams = unsafe { self.func_desc.as_ref().cParams };
-        let cmaxnames = cparams as u32 + 1;
-        let mut bstrs = vec![BSTR::default(); cmaxnames as usize];
-        let mut len = 0;
-        let result = unsafe {
-            self.typeinfo.GetNames(
-                self.func_desc.as_ref().memid,
-                bstrs.as_mut_ptr(),
-                cmaxnames,
-                &mut len,
-            )
-        };
-
-        if result.is_err() {
+        let cparams = self.func_desc.cParams;
+        if cparams <= 0 {
             return vec![];
         }
-        let mut params = vec![];
-
-        if cparams > 0 {
-            for i in 1..bstrs.len() as u32 {
-                let param = {
-                    match String::try_from(&bstrs[i as usize]) {
-                        Err(error) => Err(error.into()),
-                        Ok(str) => OleParamData::make(self, self.index, i - 1, str),
-                    }
-                };
-                params.push(param);
-            }
+        let cmaxnames = cparams as usize + 1;
+        let mut bstrs = vec![BSTR::default(); cmaxnames];
+        let mut len = 0;
+        if unsafe {
+            self.typeinfo
+                .GetNames(self.func_desc.memid, &mut bstrs, &mut len)
         }
-        params
+        .is_err()
+        {
+            return vec![];
+        }
+
+        (1..cmaxnames as u32)
+            .map(|i| match String::try_from(&bstrs[i as usize]) {
+                Err(error) => Err(error.into()),
+                Ok(name) => OleParamData::make(self, self.index, i - 1, name),
+            })
+            .collect()
     }
     pub fn offset_vtbl(&self) -> Result<i16> {
-        Ok(unsafe { self.func_desc.as_ref().oVft })
+        Ok(self.func_desc.oVft)
     }
     pub fn event_interface(&self) -> Result<Option<String>> {
         if self.is_event() {
             let mut name = BSTR::default();
             ole_docinfo_from_type(
                 &self.typeinfo,
-                &mut name,
+                Some(&mut name),
+                None,
                 ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                None,
             )?;
             return Ok(Some(String::try_from(name)?));
         }
         Ok(None)
     }
     pub fn size_params(&self) -> i16 {
-        unsafe { self.func_desc.as_ref().cParams }
+        self.func_desc.cParams
     }
     pub fn size_opt_params(&self) -> i16 {
-        unsafe { self.func_desc.as_ref().cParamsOpt }
+        self.func_desc.cParamsOpt
     }
     pub fn desc(&self) -> &FUNCDESC {
-        unsafe { self.func_desc.as_ref() }
+        &self.func_desc
     }
     pub fn get_ref_type_info(&self, href: u32) -> Result<ITypeInfo> {
         Ok(unsafe { self.typeinfo.GetRefTypeInfo(href)? })
     }
 }
 
-impl Drop for OleMethodData {
-    fn drop(&mut self) {
-        unsafe { self.typeinfo.ReleaseFuncDesc(self.func_desc.as_ptr()) };
-    }
-}
-
 pub(crate) fn ole_methods_from_typeinfo(
     typeinfo: ITypeInfo,
-    mask: i32,
+    mask: INVOKEKIND,
 ) -> Result<Vec<OleMethodData>> {
-    let type_attr = unsafe { typeinfo.GetTypeAttr()? };
+    let type_attr = TypeAttrGuard::new(typeinfo.clone())?;
     let mut methods = vec![];
     ole_methods_sub(None, &typeinfo, &mut methods, mask)?;
-    let parents = Parents::new(&typeinfo, unsafe { &*type_attr });
+    let parents = Parents::new(&typeinfo, &type_attr);
     for parent in parents.filter_map(|t| t.ok()) {
         ole_methods_sub(Some(&typeinfo), parent.typeinfo(), &mut methods, mask)?;
     }
-    unsafe { typeinfo.ReleaseTypeAttr(type_attr) };
     Ok(methods)
 }
 
@@ -328,29 +327,23 @@ fn ole_methods_sub(
     owner_typeinfo: Option<&ITypeInfo>,
     typeinfo: &ITypeInfo,
     methods: &mut Vec<OleMethodData>,
-    mask: i32,
+    mask: INVOKEKIND,
 ) -> Result<()> {
     let methods_iter = Methods::new(typeinfo)?;
-    for method in methods_iter {
-        if let Ok(method) = method {
-            if method.invkind_matches(mask) {
-                let owner_type_attr = if let Some(owner_typeinfo) = owner_typeinfo {
-                    let type_attr = unsafe { owner_typeinfo.GetTypeAttr()? };
-                    let type_attr = NonNull::new(type_attr).unwrap();
-                    Some(type_attr)
-                } else {
-                    None
-                };
-                let (typeinfo, func_desc, bstrname, method_index) = method.deconstruct();
-                methods.push(OleMethodData {
-                    owner_typeinfo: owner_typeinfo.cloned(),
-                    owner_type_attr,
-                    typeinfo,
-                    name: String::try_from(bstrname)?,
-                    index: method_index as u32,
-                    func_desc,
-                });
-            }
+    for method in methods_iter.flatten() {
+        if method.invkind_matches(mask) {
+            let owner_type_attr = owner_typeinfo
+                .map(|owner| TypeAttrGuard::new(owner.clone()))
+                .transpose()?;
+            let (typeinfo, func_desc, bstrname, method_index) = method.deconstruct();
+            methods.push(OleMethodData {
+                owner_typeinfo: owner_typeinfo.cloned(),
+                owner_type_attr,
+                typeinfo,
+                name: String::try_from(bstrname)?,
+                index: method_index as u32,
+                func_desc,
+            });
         }
     }
     Ok(())
@@ -409,8 +402,8 @@ mod tests {
         assert_eq!(m_open.return_type(), "VOID");
         assert_eq!(m_namespace.return_type(), "Folder");
 
-        assert_eq!(m_open.return_vtype(), 24);
-        assert_eq!(m_namespace.return_vtype(), 26);
+        assert_eq!(m_open.return_vtype().0, 24);
+        assert_eq!(m_namespace.return_vtype().0, 26);
 
         assert_eq!(m_open.return_type_detail(), ["VOID"]);
         assert_eq!(
@@ -422,8 +415,8 @@ mod tests {
         assert_eq!(m_namespace.invoke_kind(), "FUNC");
         assert_eq!(m_parent.invoke_kind(), "PROPERTYGET");
 
-        assert_eq!(m_namespace.invkind(), 1);
-        assert_eq!(m_parent.invkind(), 2);
+        assert_eq!(m_namespace.invkind().0, 1);
+        assert_eq!(m_parent.invkind().0, 2);
 
         assert!(m_namespace.helpstring().is_ok());
         assert_eq!(

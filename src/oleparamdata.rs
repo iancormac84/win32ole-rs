@@ -1,9 +1,12 @@
-use std::ptr::NonNull;
+
 
 use windows::{
-    Win32::oaidl::{
-        ELEMDESC, FUNCDESC, ITypeInfo, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
-        PARAMFLAG_FRETVAL,
+    Win32::System::{
+        Com::{ELEMDESC, ITypeInfo},
+        Ole::{
+            PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
+            PARAMFLAG_FRETVAL, PARAMFLAGS,
+        },
     },
     core::BSTR,
 };
@@ -11,7 +14,8 @@ use windows::{
 use crate::{
     OleMethodData,
     error::{Error, Result},
-    util::ole_typedesc2val,
+    util::{guards::FuncDescGuard, ole_typedesc2val},
+    variant::OleVariant,
 };
 
 pub struct OleParamData {
@@ -19,11 +23,11 @@ pub struct OleParamData {
     method_index: u32,
     index: u32,
     name: String,
-    func_desc: NonNull<FUNCDESC>,
+    func_desc: FuncDescGuard,
 }
 
 impl OleParamData {
-    pub fn new(olemethod: OleMethodData, n: u32) -> Result<OleParamData> {
+    pub fn new(olemethod: &OleMethodData, n: u32) -> Result<OleParamData> {
         oleparam_ole_param_from_index(olemethod.typeinfo(), olemethod.index(), n as i32)
     }
     pub fn make(
@@ -33,8 +37,7 @@ impl OleParamData {
         name: String,
     ) -> Result<OleParamData> {
         let typeinfo = olemethod.typeinfo().clone();
-        let func_desc = unsafe { typeinfo.GetFuncDesc(method_index) }?;
-        let func_desc = NonNull::new(func_desc).unwrap();
+        let func_desc = FuncDescGuard::new(typeinfo.clone(), method_index)?;
 
         Ok(OleParamData {
             typeinfo,
@@ -56,12 +59,7 @@ impl OleParamData {
     pub fn ole_type(&self) -> Result<String> {
         Ok(ole_typedesc2val(
             &self.typeinfo,
-            unsafe {
-                &(*(self.func_desc.as_ref())
-                    .lprgelemdescParam
-                    .offset(self.index as isize))
-                .tdesc
-            },
+            unsafe { &(*self.func_desc.lprgelemdescParam.offset(self.index as isize)).tdesc },
             None,
         ))
     }
@@ -69,74 +67,50 @@ impl OleParamData {
         let mut typedetails = vec![];
         ole_typedesc2val(
             &self.typeinfo,
-            &(unsafe {
-                *(self.func_desc.as_ref())
-                    .lprgelemdescParam
-                    .offset(self.index as isize)
-            })
-            .tdesc,
+            unsafe { &(*self.func_desc.lprgelemdescParam.offset(self.index as isize)).tdesc },
             Some(&mut typedetails),
         );
         Ok(typedetails)
     }
-    pub fn param_flags(&self) -> u16 {
+    pub fn param_flags(&self) -> PARAMFLAGS {
         unsafe {
-            (*(self.func_desc.as_ref())
-                .lprgelemdescParam
-                .offset(self.index as isize))
-            .Anonymous
-            .paramdesc
-            .wParamFlags
+            (*self.func_desc.lprgelemdescParam.offset(self.index as isize))
+                .Anonymous
+                .paramdesc
+                .wParamFlags
         }
     }
-    fn ole_param_flag_mask(&self, mask: i32) -> bool {
+    fn ole_param_flag_mask(&self, mask: PARAMFLAGS) -> bool {
         let paramflags = self.param_flags();
-        paramflags & mask as u16 != 0
+        paramflags.0 & mask.0 != 0
     }
     pub fn input(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FIN as i32)
+        self.ole_param_flag_mask(PARAMFLAG_FIN)
     }
     pub fn output(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FOUT as i32)
+        self.ole_param_flag_mask(PARAMFLAG_FOUT)
     }
     pub fn optional(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FOPT as i32)
+        self.ole_param_flag_mask(PARAMFLAG_FOPT)
     }
     pub fn retval(&self) -> bool {
-        self.ole_param_flag_mask(PARAMFLAG_FRETVAL as i32)
+        self.ole_param_flag_mask(PARAMFLAG_FRETVAL)
     }
-    /*pub fn default_val<T>(&self) -> Option<T> {
+    pub fn default_val(&self) -> Result<Option<OleVariant>> {
         let mask = PARAMFLAGS(PARAMFLAG_FOPT.0 | PARAMFLAG_FHASDEFAULT.0);
-        let funcdesc = unsafe { self.typeinfo.GetFuncDesc(self.index) };
-        let funcdesc = if let Ok(funcdesc) = funcdesc {
-            funcdesc
-        } else {
-            return None;
-        };
-        let elemdesc = unsafe { (*funcdesc).lprgelemdescParam.offset(self.index as isize) };
-        let paramflags = unsafe { (*elemdesc).Anonymous.paramdesc.wParamFlags };
-        let mut defval = None;
-        if paramflags & mask == mask {
-            let paramdescex = unsafe { (*elemdesc).Anonymous.paramdesc.pparamdescex };
-            defval = ole_variant2val(unsafe { &(*paramdescex).varDefaultValue });
+        let elem = self.elem_desc();
+        let paramflags = unsafe { elem.Anonymous.paramdesc.wParamFlags };
+        if (paramflags.0 & mask.0) == mask.0 {
+            let paramdescex = unsafe { elem.Anonymous.paramdesc.pparamdescex };
+            if !paramdescex.is_null() {
+                let val = OleVariant::try_from(unsafe { &(*paramdescex).varDefaultValue })?;
+                return Ok(Some(val));
+            }
         }
-        unsafe { self.typeinfo.ReleaseFuncDesc(funcdesc) };
-        defval
-    }*/
-    pub fn elem_desc(&self) -> &ELEMDESC {
-        unsafe {
-            &*self
-                .func_desc
-                .as_ref()
-                .lprgelemdescParam
-                .offset(self.index as isize)
-        }
+        Ok(None)
     }
-}
-
-impl Drop for OleParamData {
-    fn drop(&mut self) {
-        unsafe { self.typeinfo.ReleaseFuncDesc(self.func_desc.as_ptr()) };
+    pub fn elem_desc(&self) -> &ELEMDESC {
+        unsafe { &*self.func_desc.lprgelemdescParam.offset(self.index as isize) }
     }
 }
 
@@ -146,30 +120,18 @@ fn oleparam_ole_param_from_index(
     param_index: i32,
 ) -> Result<OleParamData> {
     let typeinfo = typeinfo.clone();
-    let func_desc = unsafe { typeinfo.GetFuncDesc(method_index) }?;
-    let func_desc = NonNull::new(func_desc).unwrap();
+    let func_desc = FuncDescGuard::new(typeinfo.clone(), method_index)?;
 
-    let cmaxnames = unsafe { func_desc.as_ref() }.cParams as u32 + 1;
+    let cmaxnames = func_desc.cParams as u32 + 1;
     let mut bstrs = vec![BSTR::default(); cmaxnames as usize];
     let mut len = 0;
-    let result = unsafe {
-        typeinfo
-            .GetNames(
-                func_desc.as_ref().memid,
-                bstrs.as_mut_ptr(),
-                cmaxnames,
-                &mut len,
-            )
-            .ok()
-    };
+    let result = unsafe { typeinfo.GetNames(func_desc.memid, &mut bstrs, &mut len) };
     if let Err(error) = result {
-        unsafe { typeinfo.ReleaseFuncDesc(func_desc.as_ptr()) };
         return Err(Error::Custom(format!(
             "ITypeInfo::GetNames call failed: {error}"
         )));
     }
     if param_index < 1 || len <= param_index as u32 {
-        unsafe { typeinfo.ReleaseFuncDesc(func_desc.as_ptr()) };
         return Err(Error::Custom(format!(
             "index of param must be in the range 1..{}",
             bstrs.len()
@@ -241,7 +203,7 @@ mod tests {
         let param_key = &m_add_params[0];
         assert!(param_key.is_ok());
 
-        let param = super::OleParamData::new(m_copyfile, 3);
+        let param = super::OleParamData::new(&m_copyfile, 3);
         assert!(param.is_ok());
         let param = param.unwrap();
         assert_eq!(param.name(), "OverWriteFiles");
@@ -269,27 +231,22 @@ mod tests {
         let param_key_ole_type_detail = param_key_ole_type_detail.unwrap();
         assert_eq!(param_key_ole_type_detail, ["PTR", "VARIANT"]);
 
-        let param_source_input = param_source.as_ref().unwrap().input();
-        assert_eq!(param_source_input, true);
-        let m_geticonlocation_param_input = m_geticonlocation_param.as_ref().unwrap().input();
-        assert_eq!(m_geticonlocation_param_input, false);
+        assert!(param_source.as_ref().unwrap().input());
+        assert!(!m_geticonlocation_param.as_ref().unwrap().input());
 
-        let param_source_output = param_source.as_ref().unwrap().output();
-        assert_eq!(param_source_output, false);
-        let m_geticonlocation_param_output = m_geticonlocation_param.as_ref().unwrap().output();
-        assert_eq!(m_geticonlocation_param_output, true);
+        assert!(!param_source.as_ref().unwrap().output());
+        assert!(m_geticonlocation_param.as_ref().unwrap().output());
 
-        let param_source_optional = param_source.as_ref().unwrap().optional();
-        assert_eq!(param_source_optional, false);
-        let param_overwritefiles_optional = param_overwritefiles.as_ref().unwrap().optional();
-        assert_eq!(param_overwritefiles_optional, true);
+        assert!(!param_source.as_ref().unwrap().optional());
+        assert!(param_overwritefiles.as_ref().unwrap().optional());
 
-        let param_source_retval = param_source.as_ref().unwrap().retval();
-        assert_eq!(param_source_retval, false);
-        let m_count_param_retval = m_count_param.as_ref().unwrap().retval();
-        assert_eq!(m_count_param_retval, true);
+        assert!(!param_source.as_ref().unwrap().retval());
+        assert!(m_count_param.as_ref().unwrap().retval());
 
-        /*assert_eq!(param_source.default, nil);
-        assert_eq!(param_overwritefiles.default, true);*/
+        assert_eq!(param_source.as_ref().unwrap().default_val().unwrap(), None);
+        assert_eq!(
+            param_overwritefiles.as_ref().unwrap().default_val().unwrap(),
+            Some(crate::variant::OleVariant::Bool(true))
+        );
     }
 }

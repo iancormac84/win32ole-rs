@@ -1,8 +1,9 @@
 use std::{
     ffi::OsString,
     iter::zip,
+    os::windows::ffi::OsStringExt,
     path::PathBuf,
-    ptr::{self, NonNull},
+    ptr,
 };
 
 use crate::{
@@ -10,184 +11,63 @@ use crate::{
     error::{Error, OleError, Result},
     oledata::reg_get_val,
     types::{OleClassNames, TypeInfos},
+    util::guards::TLibAttrGuard,
 };
 use windows::{
     Win32::{
-        oaidl::{ITypeInfo, ITypeLib, LIBFLAG_FHIDDEN, LIBFLAG_FRESTRICTED, SYSKIND, TLIBATTR},
-        oleauto::{LoadTypeLibEx, QueryPathOfRegTypeLib, REGKIND_NONE},
-        processenv::ExpandEnvironmentStringsW,
-        winnls::GetUserDefaultLCID,
-        winnt::LCID,
+        Globalization::GetUserDefaultLCID,
+        System::{Com::*, Environment::ExpandEnvironmentStringsW, Ole::*},
     },
-    core::{BSTR, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
+    core::{BSTR, GUID, HRESULT, HSTRING},
 };
 use windows_registry::{CLASSES_ROOT, Key};
 
-fn isdigit(c: char) -> bool {
-    c.is_ascii_digit()
-}
-
 fn atof(s: &str) -> f64 {
-    // This function stolen from either Rolf Neugebauer or Andrew Tolmach.
-    // Probably Rolf.
-    let mut a = 0.0;
-    let mut e: i32 = 0;
-
-    let mut cur_idx = 0;
-    for (idx, c) in s.chars().enumerate() {
-        cur_idx = idx;
-        if isdigit(c) {
-            a = a * 10.0 + (c as u32 - '0' as u32) as f64;
-        } else {
-            break;
-        }
-    }
-
-    if &s[cur_idx..=cur_idx] == "." {
-        cur_idx += 1;
-        let n = cur_idx;
-        for (idx, c) in s[n..].chars().enumerate() {
-            cur_idx = idx;
-            if isdigit(c) {
-                a = a * 10.0 + (c as u32 - '0' as u32) as f64;
-                e -= 1;
-            } else {
-                break;
-            }
-        }
-    }
-    if &s[cur_idx..=cur_idx] == "e" || &s[cur_idx..=cur_idx] == "E" {
-        let mut sign: i8 = 1;
-        let mut i = 0;
-        cur_idx += 1;
-        if &s[cur_idx..=cur_idx] == "+" {
-            cur_idx += 1;
-        } else if &s[cur_idx..=cur_idx] == "-" {
-            cur_idx += 1;
-            sign = -1;
-        }
-        let n = cur_idx;
-        for c in s[n..].chars() {
-            if isdigit(c) {
-                i = i * 10 + (c as u32 - '0' as u32);
-            }
-        }
-
-        e += i as i32 * sign as i32;
-    }
-
-    while e > 0 {
-        a *= 10.0;
-        e -= 1;
-    }
-
-    while e < 0 {
-        a *= 0.1;
-        e += 1;
-    }
-    a
+    s.trim().parse::<f64>().unwrap_or(0.0)
 }
 
 pub struct OleTypeLibData {
     typelib: ITypeLib,
     name: String,
-    tlib_attr: NonNull<TLIBATTR>,
+    tlib_attr: TLibAttrGuard,
 }
 
 impl OleTypeLibData {
+    fn open_with_version(typelib_str: &str, version_args: [&str; 3]) -> Result<OleTypeLibData> {
+        crate::ole_initialized();
+        if let Ok(data) = oletypelib_search_registry(typelib_str)
+            .or_else(|_| oletypelib_search_registry2(version_args))
+        {
+            return Ok(data);
+        }
+        let typelib_hstring = HSTRING::from(typelib_str);
+        let typelib = unsafe { LoadTypeLibEx(&typelib_hstring, REGKIND_NONE) }
+            .map_err(|_| Error::Custom(format!("type library `{typelib_str}` not found")))?;
+        let name = name_from_typelib(&typelib).unwrap_or_default();
+        OleTypeLibData::make(typelib, name)
+    }
+    pub fn open<S: AsRef<str>>(typelib_str: S) -> Result<OleTypeLibData> {
+        Self::new1(typelib_str)
+    }
+    pub fn open_version<S: AsRef<str>>(typelib_str: S, major: u16, minor: u16) -> Result<OleTypeLibData> {
+        let s = typelib_str.as_ref();
+        Self::open_with_version(s, [s, &major.to_string(), &minor.to_string()])
+    }
     pub fn new1<S: AsRef<str>>(typelib_str: S) -> Result<OleTypeLibData> {
-        let typelib_str = typelib_str.as_ref();
-        let mut typelibdata = oletypelib_search_registry(typelib_str);
-        if typelibdata.is_err() {
-            typelibdata = oletypelib_search_registry2([typelib_str, "", ""]);
-        } else {
-            return typelibdata;
-        }
-        if typelibdata.is_err() {
-            let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
-            if let Ok(typelib) = typelib {
-                let name = name_from_typelib(&typelib);
-                let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-                let tlib_attr = NonNull::new(tlib_attr).unwrap();
-                Ok(OleTypeLibData {
-                    typelib,
-                    name: name.unwrap_or_default(),
-                    tlib_attr,
-                })
-            } else {
-                Err(Error::Custom(format!(
-                    "type library `{typelib_str}` not found",
-                )))
-            }
-        } else {
-            typelibdata
-        }
+        let s = typelib_str.as_ref();
+        Self::open_with_version(s, [s, "", ""])
     }
     pub fn new2<S: AsRef<str>>(typelib_str: S, version: f64) -> Result<OleTypeLibData> {
-        let typelib_str = typelib_str.as_ref();
-        let mut typelibdata = oletypelib_search_registry(typelib_str);
-        if typelibdata.is_err() {
-            let version_str = version.to_string();
-            typelibdata = oletypelib_search_registry2([typelib_str, &version_str, ""]);
-        } else {
-            return typelibdata;
-        }
-        if typelibdata.is_err() {
-            let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
-            if let Ok(typelib) = typelib {
-                let name = name_from_typelib(&typelib);
-                let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-                let tlib_attr = NonNull::new(tlib_attr).unwrap();
-                Ok(OleTypeLibData {
-                    typelib,
-                    name: name.unwrap_or_default(),
-                    tlib_attr,
-                })
-            } else {
-                Err(Error::Custom(format!(
-                    "type library `{typelib_str}` not found",
-                )))
-            }
-        } else {
-            typelibdata
-        }
+        let s = typelib_str.as_ref();
+        let version_str = version.to_string();
+        Self::open_with_version(s, [s, &version_str, ""])
     }
     pub fn new3<S: AsRef<str>>(typelib_str: S, major: S, minor: S) -> Result<OleTypeLibData> {
-        let typelib_str = typelib_str.as_ref();
-        let major = major.as_ref();
-        let minor = minor.as_ref();
-        let mut typelibdata = oletypelib_search_registry(typelib_str);
-        if typelibdata.is_err() {
-            typelibdata = oletypelib_search_registry2([typelib_str, major, minor]);
-        } else {
-            return typelibdata;
-        }
-        if typelibdata.is_err() {
-            let typelib_hstring = HSTRING::from(typelib_str);
-            let typelib = unsafe { LoadTypeLibEx(typelib_hstring.as_ptr(), REGKIND_NONE) };
-            if let Ok(typelib) = typelib {
-                let name = name_from_typelib(&typelib);
-                let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-                let tlib_attr = NonNull::new(tlib_attr).unwrap();
-                Ok(OleTypeLibData {
-                    typelib,
-                    name: name.unwrap_or_default(),
-                    tlib_attr,
-                })
-            } else {
-                Err(Error::Custom(format!(
-                    "type library `{typelib_str}` not found",
-                )))
-            }
-        } else {
-            typelibdata
-        }
+        let s = typelib_str.as_ref();
+        Self::open_with_version(s, [s, major.as_ref(), minor.as_ref()])
     }
     pub fn make<S: AsRef<str>>(typelib: ITypeLib, name: S) -> Result<OleTypeLibData> {
-        let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-        let tlib_attr = NonNull::new(tlib_attr).unwrap();
+        let tlib_attr = TLibAttrGuard::new(typelib.clone())?;
         Ok(OleTypeLibData {
             typelib,
             name: name.as_ref().to_string(),
@@ -195,7 +75,7 @@ impl OleTypeLibData {
         })
     }
     pub fn guid(&self) -> GUID {
-        unsafe { self.tlib_attr.as_ref().guid }
+        self.tlib_attr.guid
     }
     pub fn name(&self) -> &str {
         &self.name
@@ -204,19 +84,15 @@ impl OleTypeLibData {
         library_name_from_typelib(&self.typelib)
     }
     pub fn version(&self) -> Result<f64> {
-        let major = unsafe { self.tlib_attr.as_ref().wMajorVerNum };
-        let minor = unsafe { self.tlib_attr.as_ref().wMinorVerNum };
-        let version = format!("{major}.{minor}");
-        match version.parse() {
-            Ok(version) => Ok(version),
-            Err(error) => Err(error.into()),
-        }
+        let major = self.tlib_attr.wMajorVerNum;
+        let minor = self.tlib_attr.wMinorVerNum;
+        Ok(format!("{major}.{minor}").parse()?)
     }
     pub fn major_version(&self) -> u16 {
-        unsafe { self.tlib_attr.as_ref().wMajorVerNum }
+        self.tlib_attr.wMajorVerNum
     }
     pub fn minor_version(&self) -> u16 {
-        unsafe { self.tlib_attr.as_ref().wMinorVerNum }
+        self.tlib_attr.wMinorVerNum
     }
     pub fn path(&self) -> Result<PathBuf> {
         let result = unsafe {
@@ -232,26 +108,24 @@ impl OleTypeLibData {
         }
 
         let bstr = result.unwrap();
-        Ok(OsString::from(HSTRING::from_wide(&bstr)).into())
+        Ok(OsString::from_wide(&bstr).into())
     }
     pub fn visible(&self) -> bool {
         let lib_flags = self.lib_flags();
 
-        lib_flags == 0
-            || lib_flags & LIBFLAG_FRESTRICTED as u16 != 0
-            || lib_flags & LIBFLAG_FHIDDEN as u16 != 0
+        lib_flags & (LIBFLAG_FRESTRICTED.0 | LIBFLAG_FHIDDEN.0) as u16 == 0
     }
     pub fn ole_types(&self) -> Vec<Result<OleTypeData>> {
         ole_types_from_typelib(&self.typelib)
     }
     pub fn lib_flags(&self) -> u16 {
-        unsafe { self.tlib_attr.as_ref().wLibFlags }
+        self.tlib_attr.wLibFlags
     }
-    pub fn lcid(&self) -> LCID {
-        unsafe { self.tlib_attr.as_ref().lcid }
+    pub fn lcid(&self) -> u32 {
+        self.tlib_attr.lcid
     }
     pub fn syskind(&self) -> SYSKIND {
-        unsafe { self.tlib_attr.as_ref().syskind }
+        self.tlib_attr.syskind
     }
     pub fn num_type_entries(&self) -> u32 {
         unsafe { self.typelib.GetTypeInfoCount() }
@@ -264,16 +138,10 @@ impl TryFrom<&ITypeInfo> for OleTypeLibData {
     fn try_from(typeinfo: &ITypeInfo) -> Result<OleTypeLibData> {
         let mut typelib = None;
         let mut index = 0;
-        unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index).ok() }?;
+        unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index) }?;
         let typelib = typelib.unwrap();
         let name = library_name_from_typelib(&typelib)?;
-        let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-        let tlib_attr = NonNull::new(tlib_attr).unwrap();
-        Ok(OleTypeLibData {
-            typelib,
-            name,
-            tlib_attr,
-        })
+        OleTypeLibData::make(typelib, name)
     }
 }
 
@@ -303,7 +171,7 @@ fn typelib_file_from_typelib<P: AsRef<str>>(ole: P) -> Result<PathBuf> {
                 }
                 let hversion = hversion?;
                 fver = atof(&version);
-                let typelib = unsafe { reg_get_val(&hversion, PCWSTR::null()) };
+                let typelib = unsafe { reg_get_val(&hversion, None) };
                 if typelib.is_err() {
                     continue;
                 } else {
@@ -330,34 +198,20 @@ fn typelib_file_from_typelib<P: AsRef<str>>(ole: P) -> Result<PathBuf> {
             continue;
         }
     }
-    file.unwrap()
+    file.unwrap_or_else(|| {
+        Err(Error::Custom(format!(
+            "type library `{}` not found in registry",
+            ole.as_ref()
+        )))
+    })
 }
 
 fn reg_get_typelib_file_path(key: Key) -> Option<Result<PathBuf>> {
-    let hwin64 = key.open("win64");
-    if let Ok(hwin64) = hwin64 {
-        let path = unsafe { reg_get_val(&hwin64, PCWSTR::null()) };
-        if let Ok(path) = path {
-            return Some(Ok(PathBuf::from(path)));
-        }
-    }
-
-    let hwin32 = key.open("win32");
-    if let Ok(hwin32) = hwin32 {
-        let path = unsafe { reg_get_val(&hwin32, PCWSTR::null()) };
-        if let Ok(path) = path {
-            return Some(Ok(PathBuf::from(path)));
-        }
-    }
-
-    let hwin16 = key.open("win16");
-    if let Ok(hwin16) = hwin16 {
-        let path = unsafe { reg_get_val(&hwin16, PCWSTR::null()) };
-        if let Ok(path) = path {
-            return Some(Ok(PathBuf::from(path)));
-        }
-    }
-    None
+    ["win64", "win32", "win16"].iter().find_map(|arch| {
+        let subkey = key.open(arch).ok()?;
+        let path = unsafe { reg_get_val(&subkey, None).ok()? };
+        Some(Ok(PathBuf::from(path)))
+    })
 }
 
 fn typelib_file_from_clsid<P: AsRef<str>>(ole: P) -> Result<PathBuf> {
@@ -373,18 +227,17 @@ fn typelib_file_from_clsid<P: AsRef<str>>(ole: P) -> Result<PathBuf> {
     match typelib {
         Ok(typelib) => {
             let typelib_hstring = HSTRING::from(&typelib);
-            let ret = unsafe { ExpandEnvironmentStringsW(&typelib_hstring, None, 0) };
-            // Documentation says that if the function fails, the return value is zero. If the buffer is too small,
-            // the return value is the required size, in characters, including the null-terminating character.
-            // If the function fails, the return value is zero. To get extended error information, call GetLastError.
+            let ret = unsafe { ExpandEnvironmentStringsW(&typelib_hstring, None) };
             if ret == 0 {
-                let error = windows::core::Error::from_thread();
-                Err(error.into())
+                Err(windows::core::Error::from_thread().into())
             } else {
-                let path = PWSTR::from_raw(vec![0; ret as usize].as_mut_ptr());
-                unsafe { ExpandEnvironmentStringsW(&typelib_hstring, Some(path), ret) };
-                let path = PathBuf::from(unsafe { path.to_string() }?);
-                Ok(path)
+                let mut buf = vec![0u16; ret as usize];
+                let written = unsafe { ExpandEnvironmentStringsW(&typelib_hstring, Some(&mut buf)) };
+                if written == 0 {
+                    return Err(windows::core::Error::from_thread().into());
+                }
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
             }
         }
         Err(error) => Err(error.into()),
@@ -434,10 +287,10 @@ pub fn oletypelib_from_guid(guid: &str, version: &str) -> Result<ITypeLib> {
     };
     let path = path?;
     let path_hstring = HSTRING::from(path.as_path());
-    let result = unsafe { LoadTypeLibEx(path_hstring.as_ptr(), REGKIND_NONE) };
-    match result {
+    let typelib = unsafe { LoadTypeLibEx(&path_hstring, REGKIND_NONE) };
+    match typelib {
+        Err(err) => Err(Error::Windows(err)),
         Ok(typelib) => Ok(typelib),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -466,7 +319,7 @@ fn oletypelib_search_registry<S: AsRef<str>>(typelib_str: S) -> Result<OleTypeLi
             let Ok(hversion) = hversion else {
                 continue;
             };
-            let tlib = unsafe { reg_get_val(&hversion, PCWSTR::null()) };
+            let tlib = unsafe { reg_get_val(&hversion, None) };
             let Ok(tlib) = tlib else {
                 continue;
             };
@@ -474,14 +327,8 @@ fn oletypelib_search_registry<S: AsRef<str>>(typelib_str: S) -> Result<OleTypeLi
             if typelib_str == tlib {
                 let typelib = oletypelib_from_guid(&guid, &version);
                 if let Ok(typelib) = typelib {
-                    let name = name_from_typelib(&typelib);
-                    let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-                    let tlib_attr = NonNull::new(tlib_attr).unwrap();
-                    maybe_oletypelibdata = Some(OleTypeLibData {
-                        typelib,
-                        name: name.unwrap_or_default(),
-                        tlib_attr,
-                    });
+                    let name = name_from_typelib(&typelib).unwrap_or_default();
+                    maybe_oletypelibdata = Some(OleTypeLibData::make(typelib, name)?);
                     found = true;
                 }
             }
@@ -510,7 +357,7 @@ fn oletypelib_search_registry2(args: [&str; 3]) -> Result<OleTypeLibData> {
     if let Some(ref version_str) = version_str {
         let hversion = hguid.open(version_str);
         if let Ok(hversion) = hversion {
-            let tlib = unsafe { reg_get_val(&hversion, PCWSTR::null()) };
+            let tlib = unsafe { reg_get_val(&hversion, None) };
             if let Ok(tlib) = tlib {
                 typelib_str = tlib;
                 version = version_str.to_string();
@@ -524,7 +371,7 @@ fn oletypelib_search_registry2(args: [&str; 3]) -> Result<OleTypeLibData> {
             let Ok(hversion) = hversion else {
                 continue;
             };
-            let tlib = unsafe { reg_get_val(&hversion, PCWSTR::null()) };
+            let tlib = unsafe { reg_get_val(&hversion, None) };
             let Ok(tlib) = tlib else {
                 continue;
             };
@@ -537,18 +384,12 @@ fn oletypelib_search_registry2(args: [&str; 3]) -> Result<OleTypeLibData> {
         }
     }
     if !typelib_str.is_empty() {
-        let typelib = oletypelib_from_guid(guid, &version);
-        if let Ok(typelib) = typelib {
-            let name = name_from_typelib(&typelib);
-            let tlib_attr = unsafe { typelib.GetLibAttr() }?;
-            let tlib_attr = NonNull::new(tlib_attr).unwrap();
-            maybe_oletypelibdata = Some(OleTypeLibData {
-                typelib,
-                name: name.unwrap_or_default(),
-                tlib_attr,
-            });
-        }
-    }
+let typelib = oletypelib_from_guid(guid, &version);
+if let Ok(typelib) = typelib {
+let name = name_from_typelib(&typelib).unwrap_or_default();
+maybe_oletypelibdata = Some(OleTypeLibData::make(typelib, name)?);
+}
+}
     if let Some(typelibdata) = maybe_oletypelibdata {
         Ok(typelibdata)
     } else {
@@ -577,33 +418,13 @@ fn make_version_str(major: &str, minor: &str) -> Option<String> {
 
 fn name_from_typelib(typelib: &ITypeLib) -> Result<String> {
     let mut bstrname = BSTR::default();
-    unsafe {
-        typelib
-            .GetDocumentation(
-                -1,
-                ptr::null_mut(),
-                &mut bstrname,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-            .ok()
-    }?;
+    unsafe { typelib.GetDocumentation(-1, None, Some(&mut bstrname), ptr::null_mut(), None) }?;
     Ok(String::try_from(bstrname)?)
 }
 
 fn library_name_from_typelib(typelib: &ITypeLib) -> Result<String> {
     let mut bstrname = BSTR::default();
-    unsafe {
-        typelib
-            .GetDocumentation(
-                -1,
-                &mut bstrname,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-            .ok()
-    }?;
+    unsafe { typelib.GetDocumentation(-1, Some(&mut bstrname), None, ptr::null_mut(), None) }?;
     Ok(String::try_from(bstrname)?)
 }
 
@@ -671,5 +492,15 @@ mod tests {
         assert!(tlib.is_ok());
         let tlib = tlib.unwrap();
         assert_eq!(tlib.name(), "Microsoft Shell Controls And Automation");
+        assert!(tlib.visible());
+    }
+
+    #[test]
+    fn test_atof_and_missing_typelib() {
+        assert_eq!(super::atof("1.9"), 1.9);
+        assert_eq!(super::atof("1.5e2"), 150.0);
+        assert_eq!(super::atof(""), 0.0);
+        assert_eq!(super::atof("."), 0.0);
+        assert!(super::OleTypeLibData::new1("NonExistent.TypeLib.999").is_err());
     }
 }

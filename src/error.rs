@@ -6,10 +6,9 @@ use std::{
     str::Utf8Error,
     string::FromUtf16Error,
 };
-
 use windows::{
-    Win32::oaidl::EXCEPINFO,
-    core::{HRESULT, WIN32_ERROR},
+    Win32::{Foundation::WIN32_ERROR, System::Com::EXCEPINFO},
+    core::HRESULT,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -116,7 +115,16 @@ impl fmt::Display for ComArgumentErrorType {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self)
+        match self {
+            Error::Io(err) => Some(err),
+            Error::Windows(err) => Some(err),
+            Error::Utf8(err) => Some(err),
+            Error::Utf16(err) => Some(err),
+            Error::ParseFloat(err) => Some(err),
+            Error::FromInt(err) => Some(err),
+            Error::IntoString(err) => Some(err),
+            _ => None,
+        }
     }
 }
 
@@ -196,11 +204,8 @@ impl fmt::Display for Error {
 
 fn ole_excepinfo2msg(excepinfo: &EXCEPINFO) -> String {
     let mut excepinfo = excepinfo.clone();
-    if !excepinfo.pfnDeferredFillIn.is_null() {
-        let function = unsafe {
-            std::mem::transmute::<*mut u8, fn(&mut EXCEPINFO) -> i32>(excepinfo.pfnDeferredFillIn)
-        };
-        let result = function(&mut excepinfo);
+    if let Some(pfn_deferred_fill_in) = excepinfo.pfnDeferredFillIn {
+        let _ = unsafe { pfn_deferred_fill_in(&mut excepinfo) };
     }
 
     let s = &excepinfo.bstrSource;
@@ -233,8 +238,26 @@ fn ole_excepinfo2msg(excepinfo: &EXCEPINFO) -> String {
         msg.push_str("<No Description>");
     }
 
-    let _ = excepinfo.bstrSource;
-    let _ = excepinfo.bstrDescription;
-
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as StdError;
+
+    #[test]
+    fn test_error_source_terminates() {
+        let leaf = Error::Generic("leaf");
+        assert!(leaf.source().is_none());
+
+        let io_err = Error::from(io::Error::other("disk"));
+        let mut depth = 0;
+        let mut cur: Option<&dyn StdError> = Some(&io_err);
+        while let Some(e) = cur {
+            depth += 1;
+            assert!(depth < 10);
+            cur = e.source();
+        }
+    }
 }

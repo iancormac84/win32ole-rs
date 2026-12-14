@@ -1,18 +1,15 @@
+pub mod guards;
+
 use crate::{
     G_RUNNING_NANO,
     error::{OleError, Result},
 };
 use std::{marker::PhantomData, ptr};
 use windows::{
-    Win32::{
-        combaseapi::{
-            CLSIDFromProgID, CLSIDFromString, CO_MTA_USAGE_COOKIE, CoIncrementMTAUsage,
-            CoInitializeEx, CoUninitialize,
-        },
-        oaidl::{ITypeInfo, ITypeLib, TYPEDESC},
-        objbase::COINIT_MULTITHREADED,
-        ole2::{OleInitialize, OleUninitialize},
-        wtypes::{VT_PTR, VT_SAFEARRAY},
+    Win32::System::{
+        Com::*,
+        Ole::{OleInitialize, OleUninitialize},
+        Variant::*,
     },
     core::{BSTR, GUID, HRESULT, HSTRING},
 };
@@ -31,9 +28,9 @@ pub fn init_runtime() -> windows::core::Result<CO_MTA_USAGE_COOKIE> {
 thread_local!(static OLE_INITIALIZED: OleInitialized = {
     unsafe {
         let result = if *G_RUNNING_NANO {
-            CoInitializeEx(None, COINIT_MULTITHREADED as u32)
+            CoInitializeEx(None, COINIT_MULTITHREADED)
         } else {
-            OleInitialize(ptr::null_mut())
+            HRESULT::from(OleInitialize(None))
         };
         match result {
             HRESULT(0) | /*RPC_E_CHANGED_MODE*/ HRESULT(-2147417850) => {
@@ -79,20 +76,15 @@ pub fn ole_initialized() {
 }
 
 pub fn get_class_id<S: AsRef<str>>(s: S) -> Result<GUID> {
-    let prog_id = s.as_ref();
-    let prog_id = HSTRING::from(prog_id);
+    let prog_id = HSTRING::from(s.as_ref());
 
     unsafe {
-        match CLSIDFromProgID(prog_id.as_ptr()) {
+        match CLSIDFromProgID(&prog_id) {
             Ok(guid) => Ok(guid),
-            Err(_error) => match CLSIDFromString(prog_id.as_ptr()) {
-                Ok(guid) => Ok(guid),
-                Err(error) => Err(OleError::runtime(
-                    error,
-                    format!("unknown OLE server: `{}`", prog_id.display()),
-                )
-                .into()),
-            },
+            Err(_) => CLSIDFromString(&prog_id).map_err(|error| {
+                OleError::runtime(error, format!("unknown OLE server: `{}`", prog_id.display()))
+                    .into()
+            }),
         }
     }
 }
@@ -102,67 +94,57 @@ pub fn ole_typedesc2val(
     typedesc: &TYPEDESC,
     mut typedetails: Option<&mut Vec<String>>,
 ) -> String {
-    let vt = typedesc.vt;
-    let typestr = match vt {
-        2 => "I2".into(),
-        3 => "I4".into(),
-        4 => "R4".into(),
-        5 => "R8".into(),
-        6 => "CY".into(),
-        7 => "DATE".into(),
-        8 => "BSTR".into(),
-        11 => "BOOL".into(),
-        12 => "VARIANT".into(),
-        14 => "DECIMAL".into(),
-        16 => "I1".into(),
-        17 => "UI1".into(),
-        18 => "UI2".into(),
-        19 => "UI4".into(),
-        20 => "I8".into(),
-        21 => "UI8".into(),
-        22 => "INT".into(),
-        23 => "UINT".into(),
-        24 => "VOID".into(),
-        25 => "HRESULT".into(),
-        26 => {
-            let typestr: String = "PTR".into();
-            if let Some(ref mut typedetails) = typedetails {
-                typedetails.push(typestr);
+    let typestr = match typedesc.vt {
+        VT_I2 => "I2".into(),
+        VT_I4 => "I4".into(),
+        VT_R4 => "R4".into(),
+        VT_R8 => "R8".into(),
+        VT_CY => "CY".into(),
+        VT_DATE => "DATE".into(),
+        VT_BSTR => "BSTR".into(),
+        VT_BOOL => "BOOL".into(),
+        VT_VARIANT => "VARIANT".into(),
+        VT_DECIMAL => "DECIMAL".into(),
+        VT_I1 => "I1".into(),
+        VT_UI1 => "UI1".into(),
+        VT_UI2 => "UI2".into(),
+        VT_UI4 => "UI4".into(),
+        VT_I8 => "I8".into(),
+        VT_UI8 => "UI8".into(),
+        VT_INT => "INT".into(),
+        VT_UINT => "UINT".into(),
+        VT_VOID => "VOID".into(),
+        VT_HRESULT => "HRESULT".into(),
+        VT_PTR => {
+            if let Some(ref mut details) = typedetails {
+                details.push("PTR".into());
             }
             return ole_ptrtype2val(typeinfo, typedesc, typedetails);
         }
-        27 => {
-            let typestr: String = "SAFEARRAY".into();
-            if let Some(ref mut typedetails) = typedetails {
-                typedetails.push(typestr);
+        VT_SAFEARRAY => {
+            if let Some(ref mut details) = typedetails {
+                details.push("SAFEARRAY".into());
             }
             return ole_ptrtype2val(typeinfo, typedesc, typedetails);
         }
-        28 => "CARRAY".into(),
-        29 => {
+        VT_CARRAY => "CARRAY".into(),
+        VT_USERDEFINED => {
             let typestr: String = "USERDEFINED".into();
-            if let Some(ref mut typedetails) = typedetails {
-                typedetails.push(typestr.clone());
+            if let Some(ref mut details) = typedetails {
+                details.push(typestr.clone());
             }
-            let str = ole_usertype2val(typeinfo, typedesc, typedetails);
-            if let Some(str) = str {
-                return str;
-            }
-            return typestr;
+            return ole_usertype2val(typeinfo, typedesc, typedetails).unwrap_or(typestr);
         }
-        13 => "UNKNOWN".into(),
-        9 => "DISPATCH".into(),
-        10 => "ERROR".into(),
-        31 => "LPWSTR".into(),
-        30 => "LPSTR".into(),
-        36 => "RECORD".into(),
-        _ => {
-            let typestr: String = "Unknown Type ".into();
-            format!("{}{}", typestr, typedesc.vt)
-        }
+        VT_UNKNOWN => "UNKNOWN".into(),
+        VT_DISPATCH => "DISPATCH".into(),
+        VT_ERROR => "ERROR".into(),
+        VT_LPWSTR => "LPWSTR".into(),
+        VT_LPSTR => "LPSTR".into(),
+        VT_RECORD => "RECORD".into(),
+        vt => format!("Unknown Type {}", vt.0),
     };
-    if let Some(typedetails) = typedetails {
-        typedetails.push(typestr.clone());
+    if let Some(details) = typedetails {
+        details.push(typestr.clone());
     }
     typestr
 }
@@ -174,7 +156,7 @@ pub fn ole_ptrtype2val(
 ) -> String {
     let mut type_ = "".into();
 
-    if typedesc.vt == VT_PTR as u16 || typedesc.vt == VT_SAFEARRAY as u16 {
+    if typedesc.vt == VT_PTR || typedesc.vt == VT_SAFEARRAY {
         type_ = ole_typedesc2val(
             typeinfo,
             unsafe { &*typedesc.Anonymous.lptdesc },
@@ -189,51 +171,36 @@ pub fn ole_usertype2val(
     typedesc: &TYPEDESC,
     typedetails: Option<&mut Vec<String>>,
 ) -> Option<String> {
-    let result = unsafe { typeinfo.GetRefTypeInfo(typedesc.Anonymous.hreftype) };
-    if result.is_err() {
-        return None;
-    }
-    let reftypeinfo = result.unwrap();
+    let reftypeinfo = unsafe { typeinfo.GetRefTypeInfo(typedesc.Anonymous.hreftype).ok()? };
     let mut bstrname = BSTR::default();
-    let result = ole_docinfo_from_type(
+    ole_docinfo_from_type(
         &reftypeinfo,
-        &mut bstrname,
+        Some(&mut bstrname),
+        None,
         ptr::null_mut(),
-        ptr::null_mut(),
-        ptr::null_mut(),
-    );
-    if result.is_err() {
-        return None;
+        None,
+    )
+    .ok()?;
+    let name = String::try_from(bstrname).ok()?;
+    if let Some(details) = typedetails {
+        details.push(name.clone());
     }
-    match String::try_from(bstrname) {
-        Err(_) => return None,
-        Ok(str) => {
-            if let Some(typedetails) = typedetails {
-                typedetails.push(str.clone());
-            }
-            Some(str)
-        }
-    }
+    Some(name)
 }
 
 pub(crate) fn ole_docinfo_from_type(
     typeinfo: &ITypeInfo,
-    name: *mut BSTR,
-    helpstr: *mut BSTR,
+    name: Option<*mut BSTR>,
+    helpstr: Option<*mut BSTR>,
     helpcontext: *mut u32,
-    helpfile: *mut BSTR,
+    helpfile: Option<*mut BSTR>,
 ) -> Result<()> {
     let mut typelib: Option<ITypeLib> = None;
     let mut index = 0;
-    unsafe {
-        typeinfo
-            .GetContainingTypeLib(&mut typelib, &mut index)
-            .ok()?
-    };
+    unsafe { typeinfo.GetContainingTypeLib(&mut typelib, &mut index)? };
     let typelib = typelib.unwrap();
-    Ok(unsafe {
-        typelib
-            .GetDocumentation(index as i32, name, helpstr, helpcontext, helpfile)
-            .ok()?
-    })
+    unsafe {
+        typelib.GetDocumentation(index as i32, name, helpstr, helpcontext, helpfile)?;
+    }
+    Ok(())
 }

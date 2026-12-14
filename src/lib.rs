@@ -1,29 +1,39 @@
 use crate::error::Result;
 use oledata::reg_get_val;
 use std::sync::LazyLock;
-use windows::core::PCWSTR;
-use windows_registry::{CLASSES_ROOT, HSTRING, LOCAL_MACHINE};
+use windows::core::HSTRING;
+use windows_registry::{CLASSES_ROOT, LOCAL_MACHINE};
 
 pub mod error;
 mod oledata;
-//mod oleeventdata;
+pub mod oleeventdata;
 mod olemethoddata;
 mod oleparamdata;
+pub mod olerecorddata;
 mod oletypedata;
 mod oletypelibdata;
 mod olevariabledata;
-pub mod types;
+pub(crate) mod types;
 mod util;
-//mod variant;
+pub mod variant;
+
+#[macro_export]
+macro_rules! ole_args {
+    ($($arg:expr),* $(,)?) => {
+        &[$($crate::variant::OleVariant::from($arg)),*]
+    };
+}
 
 pub use {
-    oledata::OleData,
-    olemethoddata::OleMethodData,
+    oledata::{OleData, OleEnumIter},
+    olemethoddata::{InvokeKind, OleMethodData},
     oleparamdata::OleParamData,
-    oletypedata::OleTypeData,
+    olerecorddata::OleRecordData,
+    oletypedata::{OleTypeData, OleTypeKind},
     oletypelibdata::{OleTypeLibData, oletypelib_from_guid},
     olevariabledata::OleVariableData,
     util::{init_runtime, ole_initialized},
+    variant::OleVariant,
 };
 
 static G_RUNNING_NANO: LazyLock<bool> = LazyLock::new(|| {
@@ -38,52 +48,21 @@ static G_RUNNING_NANO: LazyLock<bool> = LazyLock::new(|| {
     false
 });
 
+fn read_subkey_or_val(key: &windows_registry::Key, name: &str) -> Option<String> {
+    match key.open(name) {
+        Ok(subkey) => unsafe { reg_get_val(&subkey, None).ok() },
+        Err(_) => unsafe { reg_get_val(key, &HSTRING::from(name)).ok() },
+    }
+}
+
 pub fn progids() -> Result<Vec<String>> {
     let hclsids = CLASSES_ROOT.open("CLSID")?;
     let mut progids = vec![];
 
-    let clsid_iter = hclsids.keys()?;
-    for clsid in clsid_iter {
-        let hclsid = hclsids.open(&clsid);
-        if let Ok(hclsid) = hclsid {
-            match hclsid.open("ProgID") {
-                Ok(prog_id_key) => {
-                    let val = unsafe { reg_get_val(&prog_id_key, PCWSTR::null()) };
-                    if let Ok(val) = val {
-                        progids.push(val);
-                    }
-                }
-                Err(_error) => {
-                    let val = unsafe {
-                        reg_get_val(&hclsid, PCWSTR::from_raw(HSTRING::from("ProgID").as_ptr()))
-                    };
-                    if let Ok(val) = val {
-                        progids.push(val);
-                    }
-                }
-            }
-            match hclsid.open("VersionIndependentProgID") {
-                Ok(version_independent_prog_id_key) => {
-                    let val =
-                        unsafe { reg_get_val(&version_independent_prog_id_key, PCWSTR::null()) };
-                    if let Ok(val) = val {
-                        progids.push(val);
-                    }
-                }
-                Err(_error) => {
-                    let val = unsafe {
-                        reg_get_val(
-                            &hclsid,
-                            PCWSTR::from_raw(HSTRING::from("VersionIndependentProgID").as_ptr()),
-                        )
-                    };
-                    if let Ok(val) = val {
-                        progids.push(val);
-                    }
-                }
-            }
-        } else {
-            continue;
+    for clsid in hclsids.keys()? {
+        if let Ok(hclsid) = hclsids.open(&clsid) {
+            progids.extend(read_subkey_or_val(&hclsid, "ProgID"));
+            progids.extend(read_subkey_or_val(&hclsid, "VersionIndependentProgID"));
         }
     }
     Ok(progids)
